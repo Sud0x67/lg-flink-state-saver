@@ -1,5 +1,6 @@
 """Run the packaged operator in a real local Flink MiniCluster."""
 
+import json
 import os
 import signal
 import subprocess
@@ -42,6 +43,29 @@ def test_keyed_graph_job():
     lines = result.stdout.splitlines()
     for expected in ("alice:1", "bob:10", "alice:3"):
         assert expected in lines, result.stdout + result.stderr
+
+
+def test_resume_job():
+    """Resume two interrupted sessions from later events in the real Flink operator."""
+    pytest.importorskip("pyflink")
+    root = Path(__file__).resolve().parents[1]
+    result = run_job([sys.executable, str(root / "examples/resume_job.py")], root)
+    assert result.returncode == 0, result.stdout + result.stderr
+    rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    assert rows == [
+        {
+            "session_id": "alice",
+            "status": "pending",
+            "request": {"question": "Approve this amount?", "amount": 120},
+        },
+        {
+            "session_id": "bob",
+            "status": "pending",
+            "request": {"question": "Approve this amount?", "amount": 80},
+        },
+        {"session_id": "bob", "status": "rejected", "amount": 80},
+        {"session_id": "alice", "status": "approved", "amount": 120},
+    ], result.stdout + result.stderr
 
 
 def test_agent_demo_with_deterministic_model():

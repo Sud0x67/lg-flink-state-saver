@@ -42,6 +42,34 @@ python examples/graph_job.py
 
 输出包含 `alice:1`、`bob:10`、`alice:3`，展示不同 key 之间的状态隔离和同一 key 的累加。
 
+## 暂停与恢复执行
+
+[Resume 示例](examples/resume_job.py) 演示审批流程，无需模型或 API key：
+
+```bash
+python examples/resume_job.py
+```
+
+Alice、Bob 分别提交金额为 120、80 的申请。图在 `interrupt()` 处保存状态并返回待审批
+请求，算子继续处理后续事件。Bob 的拒绝事件和 Alice 的批准事件通过
+`Command(resume=False)`、`Command(resume=True)` 恢复各自的图：
+
+```json
+{"session_id": "alice", "status": "pending", "request": {"question": "Approve this amount?", "amount": 120}}
+{"session_id": "bob", "status": "pending", "request": {"question": "Approve this amount?", "amount": 80}}
+{"session_id": "bob", "status": "rejected", "amount": 80}
+{"session_id": "alice", "status": "approved", "amount": 120}
+```
+
+`input_mapper` 将 `submit` 事件转换为初始状态，将 `resume` 事件转换为 `Command`。
+恢复事件必须使用原申请的 `session_id`，它经 `key_by()` 对应到同一个 `thread_id`。
+默认的 latest 清理会保留暂停任务恢复所需的状态。
+
+示例用内存 Source 模拟审批事件；实际作业可从 Kafka 等来源接收人工审批结果。
+恢复时，暂停的节点会从头执行，`interrupt()` 返回传入的 resume 值；
+因此不要在它之前放置不可重复的副作用。这个示例展示业务流程的暂停与恢复，
+Flink 故障后的作业恢复仍需配置持久化 checkpoint 和可恢复的 Source / Sink。
+
 ## 连接真实模型
 
 [Agent 示例](examples/agent_job.py) 使用支持 tool calling 的真实模型，查询本地运费表，

@@ -45,6 +45,39 @@ python examples/graph_job.py
 Its output includes `alice:1`, `bob:10`, and `alice:3`, demonstrating isolation
 between keys and accumulation across records for the same key.
 
+## Pause and resume execution
+
+The [resume example](examples/resume_job.py) demonstrates an approval workflow
+without a model or API key:
+
+```bash
+python examples/resume_job.py
+```
+
+Alice and Bob submit amounts of 120 and 80. The graph saves its state at
+`interrupt()` and returns an approval request, leaving the operator free to process
+later events. Bob's rejection and Alice's approval resume their respective graphs
+through `Command(resume=False)` and `Command(resume=True)`:
+
+```json
+{"session_id": "alice", "status": "pending", "request": {"question": "Approve this amount?", "amount": 120}}
+{"session_id": "bob", "status": "pending", "request": {"question": "Approve this amount?", "amount": 80}}
+{"session_id": "bob", "status": "rejected", "amount": 80}
+{"session_id": "alice", "status": "approved", "amount": 120}
+```
+
+The `input_mapper` turns a `submit` event into initial state and a `resume` event
+into a `Command`. A resume event must use the original request's `session_id`,
+which `key_by()` maps to the same `thread_id`. Default latest retention preserves
+the state needed to resume interrupted tasks.
+
+The example simulates approval events with an in-memory source. Production jobs
+can receive human decisions from Kafka or another source. On resume, the paused
+node runs again from its beginning, and `interrupt()` returns the resume value;
+avoid non-repeatable side effects before it. This example demonstrates pausing
+and resuming a business workflow. Recovery after a Flink failure still requires
+persistent checkpoints and recoverable sources and sinks.
+
 ## Connect a real model
 
 The [agent example](examples/agent_job.py) uses a real model with tool calling to
