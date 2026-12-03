@@ -169,6 +169,32 @@ parallel nodes, subgraph namespaces, history queries, forks, and interrupt/resum
 The default `JsonPlusSerializer` restricts deserialization of custom types. Supply
 a suitable serializer through `serde=` for custom types or encryption.
 
+## Pydantic 2 and type checking
+
+The agent example uses Pydantic 2 `ConfigDict` and `StringConstraints` to validate
+tool arguments. City names are trimmed and must be non-empty strings. Numbers and
+extra fields are rejected.
+
+By default, the serializer restores an untrusted custom `BaseModel` as a dictionary.
+To preserve the model type in checkpoints, explicitly allow that class and use the
+same serializer configuration after recovery:
+
+```python
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from my_app.models import Profile
+
+serde = JsonPlusSerializer(allowed_msgpack_modules=[(Profile.__module__, Profile.__name__)])
+saver = FlinkStateSaver.from_runtime_context(runtime_context, serde=serde)
+```
+
+Validate data with `Profile.model_validate(...)` before it enters the graph and
+export it with `model_dump()`. Checkpoint reconstruction does not replace input
+validation. Allow only trusted model classes that workers can import.
+
+Public APIs are annotated and the wheel includes `py.typed`. Ruff checks naming,
+imports, annotations, and PEP 257 docstrings; Mypy checks package code. Untyped
+external APIs and arbitrary graph inputs, outputs, and channel values remain dynamic.
+
 ## Recovery and limitations
 
 - Use the saver after `key_by()`. Each instance belongs to one operator worker and
@@ -210,6 +236,7 @@ pytest -m 'not integration'
 pytest -m integration  # Requires PyFlink and Java; starts a JVM, with no external model calls.
 ruff check .
 ruff format --check .
+mypy
 python -m build
 python -m twine check --strict dist/*
 ```

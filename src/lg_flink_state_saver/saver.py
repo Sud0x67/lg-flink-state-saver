@@ -3,24 +3,32 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from threading import RLock
-from typing import Any
+from typing import TYPE_CHECKING, Any, Self, TypeVar
 from uuid import uuid4
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
     WRITES_IDX_MAP,
     BaseCheckpointSaver,
+    ChannelVersions,
     Checkpoint,
     CheckpointMetadata,
     CheckpointTuple,
     get_checkpoint_metadata,
     writes_sort_key,
 )
+from langgraph.checkpoint.serde.base import SerializerProtocol
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 
-from lg_flink_state_saver.state_io import StateIO, StateTable
+from ._types import InvokableGraph, StateMap, ThreadIdentity
+from .state_io import StateIO, StateTable
+
+if TYPE_CHECKING:
+    from pyflink.datastream.functions import RuntimeContext
+
+T = TypeVar("T")
 
 TABLES = ("checkpoints", "blobs", "writes", "write_index", "heads")
 
@@ -38,7 +46,13 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
     execution ends. Only explicit list() queries scan historical checkpoint keys.
     """
 
-    def __init__(self, states: dict, identity_state, *, serde=None) -> None:
+    def __init__(
+        self,
+        states: Mapping[str, StateMap],
+        identity_state: ThreadIdentity,
+        *,
+        serde: SerializerProtocol | None = None,
+    ) -> None:
         super().__init__(
             serde=serde if serde is not None else JsonPlusSerializer(allowed_msgpack_modules=[])
         )
@@ -46,10 +60,16 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
         self.tables = {name: StateTable(states[name], self.io) for name in TABLES}
         self.identity_state = identity_state
         self._lock = RLock()
-        self._thread_id = None
+        self._thread_id: str | None = None
 
     @classmethod
-    def from_runtime_context(cls, runtime_context, *, state_prefix="lg-flink-v1", serde=None):
+    def from_runtime_context(
+        cls,
+        runtime_context: RuntimeContext,
+        *,
+        state_prefix: str = "lg-flink-v1",
+        serde: SerializerProtocol | None = None,
+    ) -> Self:
         """Create managed state in a keyed operator's open() method.
 
         Keep state_prefix and the operator UID stable across restore. Do not add
@@ -60,7 +80,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
 
         if not isinstance(state_prefix, str) or not state_prefix.strip():
             raise ValueError("state_prefix must be a non-empty string")
-        states = {
+        states: dict[str, StateMap] = {
             name: runtime_context.get_map_state(
                 MapStateDescriptor(
                     f"{state_prefix}-{name}",
@@ -75,7 +95,15 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
         )
         return cls(states, identity, serde=serde)
 
-    def invoke(self, graph, value, *, thread_id: str, config=None, **kwargs):
+    def invoke(
+        self,
+        graph: InvokableGraph,
+        value: Any,
+        *,
+        thread_id: str,
+        config: RunnableConfig | None = None,
+        **kwargs: Any,
+    ) -> Any:
         """Bind the current key and synchronously invoke a graph or agent.
 
         Call on the operator thread after key_by(). thread_id must map one-to-one
@@ -83,7 +111,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
         """
         if not isinstance(thread_id, str) or not thread_id:
             raise ValueError("thread_id must be a non-empty string")
-        merged = dict(config or {})
+        merged: RunnableConfig = {**(config or {})}
         configurable = dict(merged.get("configurable", {}))
         if configurable.get("thread_id", thread_id) != thread_id:
             raise ValueError("config thread_id does not match the current Flink key")
@@ -112,7 +140,8 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
             self.identity_state.update(thread_id)
         self._thread_id = thread_id
 
-    def run(self, operation):
+    def run(self, operation: Callable[[], T]) -> T:
+        """Service managed-state access while executing a synchronous callback."""
         self.io.assert_owner()
         try:
             return self.io.run(operation)
@@ -120,7 +149,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
             for table in self.tables.values():
                 table.reset()
 
-    def clear_key(self):
+    def clear_key(self) -> None:
         """Expire a whole key on its operator thread, retaining no dangling blobs."""
         self.io.assert_owner()
         for table in self.tables.values():
@@ -128,25 +157,27 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
         self.identity_state.clear()
         self._thread_id = None
 
-    def close(self):
+    def close(self) -> None:
+        """Shut down the graph executor on the operator thread."""
         self.io.close()
 
-    def _decode(self, raw: bytes):
+    def _decode(self, raw: bytes) -> Any:
         kind, separator, payload = raw.partition(b"\0")
         if not separator:
             raise ValueError("Invalid serialized state entry")
         return self.serde.loads_typed((kind.decode("utf-8"), payload))
 
-    def _read(self, table: str, key: str):
+    def _read(self, table: str, key: str) -> Any:
         raw = self.tables[table].get(key)
         return self._decode(raw) if raw is not None else None
 
-    def _write(self, table: str, key: str, value):
+    def _write(self, table: str, key: str, value: Any) -> None:
         kind, payload = self.serde.dumps_typed(value)
         # MapState accepts bytes directly; there is no JSON document constraint.
         self.tables[table].put(key, kind.encode("utf-8") + b"\0" + payload)
 
     def get_next_version(self, current: str | None, channel: None) -> str:
+        """Generate a monotonic channel version that is unique across forks."""
         # Two forks from the same checkpoint must never share the same blob key.
         counter = int(current.split(".", 1)[0]) if current is not None else 0
         return f"{counter + 1:032}.{uuid4().hex}"
@@ -169,6 +200,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
         }
 
     def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        """Retrieve a checkpoint and its pending writes for the bound key."""
         with self._lock:
             thread, ns, checkpoint_id = self._identity(config)
             checkpoint_id = checkpoint_id or self._read("heads", ns)
@@ -202,8 +234,9 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
         config: RunnableConfig,
         checkpoint: Checkpoint,
         metadata: CheckpointMetadata,
-        new_versions: dict,
+        new_versions: ChannelVersions,
     ) -> RunnableConfig:
+        """Persist checkpoint metadata and changed channel values."""
         with self._lock:
             thread, ns, parent = self._identity(config)
             checkpoint_id = checkpoint["id"]
@@ -240,6 +273,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
         task_id: str,
         task_path: str = "",
     ) -> None:
+        """Persist task writes, preserving LangGraph's retry semantics."""
         with self._lock:
             _, ns, checkpoint_id = self._identity(config)
             if checkpoint_id is None:
@@ -263,12 +297,16 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
         self,
         config: RunnableConfig | None,
         *,
-        filter: dict | None = None,
+        filter: dict[str, Any] | None = None,
         before: RunnableConfig | None = None,
         limit: int | None = None,
     ) -> Iterator[CheckpointTuple]:
+        """Yield matching checkpoints for the bound key, newest first."""
         if limit is not None and limit <= 0:
             return
+        thread = self._thread_id
+        if thread is None:
+            raise ValueError("Bind the current Flink key before listing checkpoints")
         if config is not None:
             self._identity(config)
         cfg = config["configurable"] if config else {}
@@ -288,7 +326,9 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
                 continue
             if before_id and checkpoint_id >= before_id:
                 continue
-            item = self.get_tuple(self._config(self._thread_id, ns, checkpoint_id))
+            item = self.get_tuple(self._config(thread, ns, checkpoint_id))
+            if item is None:
+                raise RuntimeError("Checkpoint disappeared while listing history")
             if filter and not all(item.metadata.get(k) == v for k, v in filter.items()):
                 continue
             yield item
@@ -297,6 +337,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
                 break
 
     def delete_thread(self, thread_id: str) -> None:
+        """Delete all checkpoint history for the currently bound thread."""
         with self._lock:
             if thread_id != self._thread_id:
                 raise ValueError("Can only delete the currently bound Flink key")

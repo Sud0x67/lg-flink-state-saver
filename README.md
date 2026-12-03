@@ -153,6 +153,29 @@ self.saver.close()
 分支和 interrupt/resume。默认使用限制自定义类型反序列化的 `JsonPlusSerializer`；
 需要自定义类型或加密时，可通过 `serde=` 传入合适的序列化器。
 
+## Pydantic 2 与类型检查
+
+Agent 示例使用 Pydantic 2 的 `ConfigDict` 和 `StringConstraints` 校验工具参数：
+城市名去除首尾空格后不能为空，且不接受数字或额外字段。
+
+自定义 `BaseModel` 放入 checkpoint 时，默认序列化器会将未授权的类型恢复为字典。
+需要保留模型类型时，必须显式允许对应的类，并在恢复时使用相同配置：
+
+```python
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from my_app.models import Profile
+
+serde = JsonPlusSerializer(allowed_msgpack_modules=[(Profile.__module__, Profile.__name__)])
+saver = FlinkStateSaver.from_runtime_context(runtime_context, serde=serde)
+```
+
+数据进入图之前使用 `Profile.model_validate(...)` 校验，导出使用 `model_dump()`；
+checkpoint 恢复不应替代输入校验。仅允许自己信任且可在 worker 中导入的模型类。
+
+包内公开接口提供类型标注，并随 wheel 分发 `py.typed`。
+Ruff 检查命名、导入、类型标注和 PEP 257 文档字符串；Mypy 检查包内代码。
+外部库缺失的类型信息以及任意图输入、输出和 channel 值保留动态类型。
+
 ## 恢复与使用边界
 
 - 必须用于 `key_by()` 后的流。每个 saver 属于一个算子 worker，同一实例不支持跨输入并发调用。
@@ -188,6 +211,7 @@ pytest -m 'not integration'
 pytest -m integration  # 需要 PyFlink 和 Java，实际启动 JVM；不调用外部模型
 ruff check .
 ruff format --check .
+mypy
 python -m build
 python -m twine check --strict dist/*
 ```

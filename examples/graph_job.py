@@ -1,21 +1,25 @@
 """Offline LangGraph smoke demo: keyed sums, no model or API key required."""
 
 import sys
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
 from pyflink.common import Configuration, Types
 from pyflink.datastream import StreamExecutionEnvironment
 
-from lg_flink_state_saver import LangGraphProcessFunction
+from lg_flink_state_saver import FlinkStateSaver, LangGraphProcessFunction
 
 
 class State(TypedDict):
+    """Current input amount and the accumulated total for one key."""
+
     amount: int
     total: int
 
 
-def build_graph(saver):
+def build_graph(saver: FlinkStateSaver) -> CompiledStateGraph[State, Any, State, State]:
+    """Compile a keyed accumulator using the supplied checkpointer."""
     graph = StateGraph(State)
     graph.add_node("add", lambda s: {"total": s.get("total", 0) + s["amount"]})
     graph.add_edge(START, "add")
@@ -23,7 +27,8 @@ def build_graph(saver):
     return graph.compile(checkpointer=saver)
 
 
-def main():
+def main() -> None:
+    """Run interleaved records through the keyed accumulator."""
     config = Configuration()
     config.set_string("python.executable", sys.executable)
     config.set_string("python.client.executable", sys.executable)

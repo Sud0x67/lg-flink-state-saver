@@ -1,9 +1,17 @@
 """Marshal state reads and writes onto the operator thread, with record-local read caches."""
 
+from __future__ import annotations
+
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
 from queue import Queue
 from threading import Lock, get_ident
+from typing import Any, TypeVar
+
+from ._types import StateMap
+
+T = TypeVar("T")
 
 
 class StateIO:
@@ -13,40 +21,43 @@ class StateIO:
     operator thread touches PyFlink state, including consuming its iterators.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.owner = get_ident()
-        self.requests = Queue()
+        self.requests: Queue[tuple[Callable[[], Any], Future[Any]] | None] = Queue()
         self._lifecycle = Lock()
         self._running = False
         self._accepting = False
         self._closed = False
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="langgraph")
 
-    def assert_owner(self):
+    def assert_owner(self) -> None:
+        """Reject state access from a thread other than the operator thread."""
         if get_ident() != self.owner:
             raise RuntimeError("Flink state access must run on the operator thread")
 
-    def call(self, operation):
+    def call(self, operation: Callable[[], T]) -> T:
+        """Execute an operation on the owner thread and return its result."""
+        response: Future[T] | None = None
         with self._lifecycle:
             if self._closed:
                 raise RuntimeError("StateIO is closed")
             if get_ident() != self.owner:
                 if not self._accepting:
                     raise RuntimeError("Worker state access requires an active saver.run()")
-                response = Future()
-                self.requests.put((operation, response))
-            else:
-                response = None
+                pending: Future[T] = Future()
+                self.requests.put((operation, pending))
+                response = pending
         return operation() if response is None else response.result()
 
-    def _finish(self, _):
+    def _finish(self, _: Future[Any]) -> None:
         # Queue the completion marker while excluding new requests. Requests
         # already accepted stay ahead of the marker and are always serviced.
         with self._lifecycle:
             self._accepting = False
             self.requests.put(None)
 
-    def run(self, operation):
+    def run(self, operation: Callable[[], T]) -> T:
+        """Run a graph operation while servicing its managed-state requests."""
         self.assert_owner()
         with self._lifecycle:
             if self._closed:
@@ -61,16 +72,17 @@ class StateIO:
                 request = self.requests.get()
                 if request is None:
                     return result.result()
-                operation, response = request
+                state_operation, state_response = request
                 try:
-                    response.set_result(operation())
+                    state_response.set_result(state_operation())
                 except BaseException as exc:  # noqa: BLE001 - propagate RPC failures
-                    response.set_exception(exc)
+                    state_response.set_exception(exc)
         finally:
             with self._lifecycle:
                 self._running = self._accepting = False
 
-    def close(self):
+    def close(self) -> None:
+        """Release the graph executor after the active invocation has finished."""
         self.assert_owner()
         with self._lifecycle:
             if self._running:
@@ -82,28 +94,33 @@ class StateIO:
 class StateTable:
     """A read cache over MapState; mutations synchronously run on its owner thread."""
 
-    def __init__(self, state, io: StateIO):
+    def __init__(self, state: StateMap, io: StateIO) -> None:
         self.state = state
         self.io = io
         self.reset()
 
-    def reset(self):
-        self.cache = {}
+    def reset(self) -> None:
+        """Discard cached rows without changing managed state."""
+        self.cache: dict[str, bytes | None] = {}
 
-    def get(self, key):
+    def get(self, key: str) -> bytes | None:
+        """Read a row, reusing a successful read within the current invocation."""
         if key not in self.cache:
             raw = self.io.call(lambda: self.state.get(key))
             self.cache[key] = bytes(raw) if raw is not None else None
         return self.cache[key]
 
-    def put(self, key, value):
+    def put(self, key: str, value: bytes) -> None:
+        """Persist a row before updating its cached value."""
         self.io.call(lambda: self.state.put(key, value))
         self.cache[key] = value
 
-    def keys(self):
+    def keys(self) -> set[str]:
+        """Materialize managed-state keys on the operator thread."""
         # Consume the backend iterator on its owner thread as well.
         return set(self.io.call(lambda: list(self.state.keys())))
 
-    def clear(self):
+    def clear(self) -> None:
+        """Clear both managed rows and cached reads for the current key."""
         self.io.call(self.state.clear)
         self.reset()

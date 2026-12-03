@@ -12,6 +12,7 @@ From the repository root, run:
 ```bash
 ruff check .
 ruff format --check .
+mypy
 pytest
 python -m build
 python -m twine check --strict dist/*

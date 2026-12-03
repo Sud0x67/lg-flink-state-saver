@@ -26,8 +26,20 @@ Issues = "https://github.com/Sud0x67/lg-flink-state-saver/issues"
 
 [project.optional-dependencies]
 flink = ["apache-flink>=2.2.1,<2.3"]
-agent = ["langchain>=1.5.2,<2", "langchain-openai>=1.8.5,<2", "python-dotenv>=1.2,<2"]
-dev = ["pytest>=8,<10", "ruff>=0.14,<1", "build>=1.2", "twine>=6,<7"]
+agent = [
+  "langchain>=1.5.2,<2",
+  "langchain-openai>=1.8.5,<2",
+  "python-dotenv>=1.2,<2",
+  "pydantic>=2.7.4,<3",
+]
+dev = [
+  "pytest>=8,<10",
+  "ruff>=0.14,<1",
+  "build>=1.2",
+  "twine>=6,<7",
+  "mypy>=1.15,<2",
+  "pydantic>=2.7.4,<3",
+]
 
 [tool.hatch.build.targets.wheel]
 # Twine 6 supports core metadata through 2.4.
@@ -36,7 +48,17 @@ packages = ["src/lg_flink_state_saver"]
 
 [tool.hatch.build.targets.sdist]
 core-metadata-version = "2.4"
-include = ["/.env.example", "/src", "/examples", "/tests", "/README.md", "/README.en.md", "/RELEASING.md", "/LICENSE", "/pyproject.toml"]
+include = [
+  "/.env.example",
+  "/src",
+  "/examples",
+  "/tests",
+  "/README.md",
+  "/README.en.md",
+  "/RELEASING.md",
+  "/LICENSE",
+  "/pyproject.toml",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -45,3 +67,27 @@ markers = ["integration: starts a real Flink JVM (requires the flink extra and J
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "N", "ANN", "D"]
+# Graph payloads and serialized channel values intentionally support arbitrary types.
+ignore = ["ANN401", "D105", "D107"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["ANN", "D"]
+# Optional agent imports must follow the importorskip guard.
+"tests/test_agent.py" = ["E402"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "pep257"
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src/lg_flink_state_saver"]
+check_untyped_defs = true
+disallow_untyped_defs = true
+disallow_any_generics = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+ignore_missing_imports = true

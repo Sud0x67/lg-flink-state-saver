@@ -138,6 +138,8 @@ def test_failed_bind_invalidates_previous_thread():
             saver.bind("b")
         with pytest.raises(ValueError, match="Bind the current Flink key"):
             saver.get_tuple({"configurable": {"thread_id": "b"}})
+        with pytest.raises(ValueError, match="Bind the current Flink key"):
+            list(saver.list(None))
         assert saver.invoke(graph, {"amount": 2}, thread_id="a")["total"] == 3
     finally:
         saver.close()

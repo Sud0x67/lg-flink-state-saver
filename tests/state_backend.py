@@ -80,10 +80,10 @@ class MemoryValue:
         self.values.pop(self.name, None)
 
 
-def make_saver(thread="a", snapshot=None):
+def make_saver(thread="a", snapshot=None, *, serde=None):
     storage = MemoryState(snapshot)
     storage.current_key = thread
-    saver = FlinkStateSaver(storage.maps, storage.identity)
+    saver = FlinkStateSaver(storage.maps, storage.identity, serde=serde)
     saver.bind(thread)
     return saver, storage
 
