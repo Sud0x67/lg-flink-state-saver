@@ -1,6 +1,6 @@
 # lg-flink-state-saver
 
-English | [简体中文](README.md)
+English | [简体中文](https://github.com/Sud0x67/lg-flink-state-saver/blob/main/README.md)
 
 Run LangGraph graphs and LangChain agents inside PyFlink operators, with their
 checkpoints stored in **Flink managed keyed state**. No separate checkpoint database
@@ -50,7 +50,7 @@ between keys and accumulation across records for the same key.
 
 ## Pause and resume execution
 
-The [resume example](examples/resume_job.py) demonstrates an approval workflow
+The [resume example](https://github.com/Sud0x67/lg-flink-state-saver/blob/main/examples/resume_job.py) demonstrates an approval workflow
 without a model or API key:
 
 ```bash
@@ -83,7 +83,7 @@ persistent checkpoints and recoverable sources and sinks.
 
 ## Connect a real model
 
-The [agent example](examples/agent_job.py) uses a real model with tool calling to
+The [agent example](https://github.com/Sud0x67/lg-flink-state-saver/blob/main/examples/agent_job.py) uses a real model with tool calling to
 look up local shipping rates and remember the user's city. The complete job is:
 in-memory source → key by session → agent operator → print sink.
 

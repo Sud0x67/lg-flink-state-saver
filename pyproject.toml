@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lg-flink-state-saver"
-version = "0.1.0"
+version = "0.2.0"
 description = "LangGraph and LangChain agent checkpoints backed by Flink managed keyed state"
 readme = "README.en.md"
 requires-python = ">=3.11"
@@ -58,6 +58,7 @@ include = [
   "/RELEASING.md",
   "/LICENSE",
   "/pyproject.toml",
+  "/uv.lock",
 ]
 
 [tool.pytest.ini_options]

@@ -24,26 +24,28 @@ do not call an external model service. For an optional live check, configure `.e
 as described in the README and run `python examples/agent_job.py`.
 
 Keep the version in `pyproject.toml` and `src/lg_flink_state_saver/__init__.py` in
-sync. Use a clean `dist/` directory when preparing a later version so that old
+sync, then run `uv lock` to update the project's version in `uv.lock`.
+Use a clean `dist/` directory when preparing a later version so that old
 artifacts cannot be uploaded accidentally.
 
 ## GitHub Actions Trusted Publishing
 
 The repository is [Sud0x67/lg-flink-state-saver](https://github.com/Sud0x67/lg-flink-state-saver).
-For the first release:
+Configure Trusted Publishing once:
 
 1. Sign in to PyPI and add a pending publisher on the account's
    [Publishing page](https://pypi.org/manage/account/publishing/).
 2. Enter the project name `lg-flink-state-saver`, GitHub owner `Sud0x67`, repository
    `lg-flink-state-saver`, workflow filename `publish.yml`, and environment `pypi`.
 3. Create a GitHub environment named `pypi` in this repository.
-4. Confirm that CI passes and the release versions match, then explicitly create
-   and push the release tag:
 
-   ```bash
-   git tag v0.1.0
-   git push origin v0.1.0
-   ```
+For each release, confirm that CI passes and the release versions match, then
+create and push the version tag:
+
+```bash
+git tag v0.2.0
+git push origin v0.2.0
+```
 
 `.github/workflows/publish.yml` checks the version tag, runs lint and tests,
 builds and validates both distributions, and publishes them with OIDC.
@@ -61,7 +63,7 @@ Do not store tokens in the repository. For token authentication, use
 After validating the artifacts:
 
 ```bash
-python -m twine upload dist/lg_flink_state_saver-0.1.0-py3-none-any.whl dist/lg_flink_state_saver-0.1.0.tar.gz
+python -m twine upload dist/lg_flink_state_saver-0.2.0-py3-none-any.whl dist/lg_flink_state_saver-0.2.0.tar.gz
 ```
 
 TestPyPI has separate credentials. To test an upload there, use
@@ -72,7 +74,7 @@ TestPyPI has separate credentials. To test an upload there, use
 In a fresh Python 3.11 environment:
 
 ```bash
-pip install --index-url https://pypi.org/simple 'lg-flink-state-saver[flink,agent]==0.1.0'
+pip install --index-url https://pypi.org/simple 'lg-flink-state-saver[flink,agent]==0.2.0'
 python -c 'from lg_flink_state_saver import FlinkStateSaver; print(FlinkStateSaver)'
 ```
 
