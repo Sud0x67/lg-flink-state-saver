@@ -21,14 +21,14 @@ dependencies = ["langgraph>=1.2.25,<2", "langgraph-checkpoint>=4.3.2,<5"]
 
 [project.optional-dependencies]
 flink = ["apache-flink>=2.2.1,<2.3"]
-agent = ["langchain>=1.5.2,<2", "langchain-openai>=1.8.5,<2"]
+agent = ["langchain>=1.5.2,<2", "langchain-openai>=1.8.5,<2", "python-dotenv>=1.2,<2"]
 dev = ["pytest>=8,<10", "ruff>=0.14,<1", "build>=1.2", "twine>=6,<7"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/lg_flink_state_saver"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/src", "/examples", "/tests", "/README.md", "/RELEASING.md", "/LICENSE", "/pyproject.toml"]
+include = ["/.env.example", "/src", "/examples", "/tests", "/README.md", "/RELEASING.md", "/LICENSE", "/pyproject.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

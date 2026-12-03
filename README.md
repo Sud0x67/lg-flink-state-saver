@@ -68,15 +68,26 @@ Flink key 必须为非空字符串，并与一个 LangGraph `thread_id` 一一�
 Alice 和 Bob 的会话交错输入，Alice 的下一轮对话能够读取自己的城市。
 
 ```bash
-export OPENAI_API_KEY='your-key'
-export OPENAI_MODEL='your-model'
-# 如使用 OpenAI 兼容服务：
-# export OPENAI_BASE_URL='https://your-endpoint/v1'
+cp .env.example .env
+# 编辑 .env，填写真实 API key、模型名称和可选的兼容服务地址
 python examples/agent_job.py
 ```
 
-`.env.example` 仅作配置示例；程序直接读取环境变量，不会自动加载 `.env`。
-在集群上运行时，需把依赖和环境变量提供给每个 Python worker。
+项目根目录的 `.env` 配置示例：
+
+```dotenv
+OPENAI_API_KEY=你的真实API_KEY
+OPENAI_MODEL=你的模型名称
+# OpenAI 兼容服务填写此项；使用官方服务时可省略
+OPENAI_BASE_URL=https://your-endpoint/v1
+```
+
+作业自动加载项目根目录的 `.env`，从其他工作目录启动也可定位；已有环境变量优先。
+无需手动 `export`，也无需修改代码。缺少 key 或模型名时会在启动 JVM 前提示。
+模型需要支持 tool calling；每次请求超时 60 秒，最多重试 2 次。
+这里的回答和工具选择由真实模型完成，运费工具查询 demo 内置的本地费率表。
+`.env` 已被 Git 忽略，不会进入分发包。集群部署时需把依赖和环境变量提供给
+每个 Python worker；提交机器上的 `.env` 不会自动分发到远端节点。
 
 不需要模型和 API key 的 LangGraph 验证作业：
 

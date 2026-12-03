@@ -61,6 +61,7 @@ class Model(BaseChatModel):
         return ChatResult(generations=[ChatGeneration(message=answer)])
 
 os.environ["OPENAI_MODEL"] = "test-model"
+os.environ["OPENAI_API_KEY"] = "test-api-key"
 ns = runpy.run_path("examples/agent_job.py")
 ns["build_agent"].__globals__["ChatOpenAI"] = lambda **kwargs: Model()
 ns["main"]()

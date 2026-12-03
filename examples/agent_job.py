@@ -3,7 +3,9 @@
 import json
 import os
 import sys
+from pathlib import Path
 
+from dotenv import load_dotenv
 from langchain.agents import create_agent
 from langchain.tools import tool
 from langchain_openai import ChatOpenAI
@@ -21,7 +23,12 @@ def shipping_fee(city: str) -> str:
 
 def build_agent(saver):
     return create_agent(
-        ChatOpenAI(model=os.environ["OPENAI_MODEL"], temperature=0),
+        ChatOpenAI(
+            model=os.environ["OPENAI_MODEL"],
+            temperature=0,
+            timeout=60,
+            max_retries=2,
+        ),
         tools=[shipping_fee],
         system_prompt="你是快递助手。查询运费时调用工具，回答简短，并记住用户的城市。",
         checkpointer=saver,
@@ -40,6 +47,11 @@ def agent_output(row, result):
 
 
 def main():
+    env_file = Path(__file__).resolve().parents[1] / ".env"
+    load_dotenv(env_file, override=False)
+    missing = [name for name in ("OPENAI_API_KEY", "OPENAI_MODEL") if not os.getenv(name)]
+    if missing:
+        raise SystemExit(f"请在 {env_file} 或环境变量中配置：{', '.join(missing)}")
     config = Configuration()
     config.set_string("python.executable", sys.executable)
     config.set_string("python.client.executable", sys.executable)
