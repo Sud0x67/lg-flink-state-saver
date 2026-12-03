@@ -13,13 +13,11 @@ The package provides two entry points:
 - `FlinkStateSaver`: add LangGraph checkpointing to an existing keyed operator.
 
 Extracted from [langgraph4flink_examples](https://github.com/Sud0x67/langgraph4flink_examples).
-The current version is `0.1.0` and has **not yet been published to PyPI**.
 
 ## Quick start
 
 The local examples require Python 3.11 and Java. The tested combination is Java 21,
 PyFlink 2.2.1, LangGraph 1.2.25, langgraph-checkpoint 4.3.2, and LangChain 1.5.2.
-Other versions allowed by the dependency ranges have not been tested individually.
 
 ```bash
 git clone https://github.com/Sud0x67/lg-flink-state-saver.git
@@ -38,7 +36,7 @@ uv sync --python 3.11 --extra flink --extra agent --extra dev
 With uv, prefix the commands below with `uv run`, for example `uv run python` or
 `uv run pytest`.
 
-Start with the example that needs no model or API key:
+An example that needs no model or API key:
 
 ```bash
 python examples/graph_job.py
@@ -74,9 +72,7 @@ python examples/agent_job.py
 ```
 
 The example loads `.env` from the project root regardless of the working directory.
-Existing environment variables take precedence. Missing credentials or a model name
-are reported before the JVM starts. Model requests have a 60-second timeout and
-up to two retries.
+Existing environment variables take precedence.
 
 Alice and Bob send interleaved messages. The output has this form; the wording
 depends on the model. The example prompts and responses are in Chinese:
@@ -89,10 +85,6 @@ depends on the model. The example prompts and responses are in Chinese:
 
 The last response recalls that Alice lives in Hangzhou. Shipping rates come from a
 local demo table; the model chooses the tool and generates the responses.
-
-`.env` is excluded from Git and distribution archives. On a cluster, install the
-dependencies and supply environment variables to every Python worker. The local
-`.env` file is not automatically distributed to remote workers.
 
 ## Use an agent as an operator
 
@@ -260,7 +252,7 @@ external APIs and arbitrary graph inputs, outputs, and channel values remain dyn
 
 ## Installation options and publishing
 
-After publication to PyPI:
+Install from PyPI:
 
 ```bash
 pip install 'lg-flink-state-saver[flink,agent]'

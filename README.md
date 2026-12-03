@@ -12,13 +12,11 @@ checkpoint / savepoint 一起恢复，并在调整并行度时重新分配。
 - `FlinkStateSaver`：在已有的 keyed 算子中接入 LangGraph checkpoint。
 
 代码抽取自 [langgraph4flink_examples](https://github.com/Sud0x67/langgraph4flink_examples)。
-当前版本为 `0.1.0`，尚未发布到 PyPI。
 
 ## 快速开始
 
 本地示例需要 Python 3.11 和 Java。已验证的组合为 Java 21、PyFlink 2.2.1、
 LangGraph 1.2.25、langgraph-checkpoint 4.3.2 和 LangChain 1.5.2。
-依赖声明允许的其他版本尚未逐一验证。
 
 ```bash
 git clone https://github.com/Sud0x67/lg-flink-state-saver.git
@@ -36,7 +34,7 @@ uv sync --python 3.11 --extra flink --extra agent --extra dev
 
 使用 uv 时，将下面的 `python`、`pytest` 等命令写为 `uv run python`、`uv run pytest`。
 
-先运行无需模型和 API key 的示例：
+无需模型和 API key 的示例：
 
 ```bash
 python examples/graph_job.py
@@ -69,7 +67,6 @@ python examples/agent_job.py
 ```
 
 示例自动读取项目根目录的 `.env`，不依赖启动时的工作目录；已有环境变量优先。
-缺少 API key 或模型名时，会在启动 JVM 前提示。模型请求超时为 60 秒，最多重试 2 次。
 
 Alice 和 Bob 交错输入，输出形式如下，具体措辞由模型决定：
 
@@ -78,9 +75,6 @@ Alice 和 Bob 交错输入，输出形式如下，具体措辞由模型决定：
 {"session_id": "bob", "answer": "上海运费为12元。"}
 {"session_id": "alice", "answer": "您刚才说住在杭州。"}
 ```
-
-`.env` 不会提交到 Git，也不会进入分发包。集群部署时，需为每个 Python worker
-安装依赖并提供环境变量；本地 `.env` 不会自动分发到远端节点。
 
 ## 将 Agent 用作算子
 
@@ -228,7 +222,7 @@ Ruff 检查命名、导入、类型标注和 PEP 257 文档字符串；Mypy 检�
 
 ## 安装选项与发布
 
-发布到 PyPI 后，可使用：
+从 PyPI 安装：
 
 ```bash
 pip install 'lg-flink-state-saver[flink,agent]'

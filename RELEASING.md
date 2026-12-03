@@ -1,8 +1,9 @@
 # Publishing lg-flink-state-saver
 
 The distribution name is `lg-flink-state-saver`; the import name is
-`lg_flink_state_saver`. Version `0.1.0` has not yet been uploaded to PyPI.
-Pushing `main` runs CI only. Publishing requires an explicit version tag.
+`lg_flink_state_saver`.
+Pushing `main` runs CI only. The GitHub Actions publishing workflow runs when a
+version tag is pushed. Manual uploads are also supported, as described below.
 
 ## Validate a release
 
