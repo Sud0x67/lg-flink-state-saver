@@ -1,0 +1,220 @@
+# lg-flink-state-saver
+
+English | [简体中文](README.md)
+
+Run LangGraph graphs and LangChain agents inside PyFlink operators, with their
+checkpoints stored in **Flink managed keyed state**. No separate checkpoint database
+is required. Agent state is restored with Flink checkpoints and savepoints, and
+redistributed when the job is rescaled.
+
+The package provides two entry points:
+
+- `LangGraphProcessFunction`: wrap a graph or agent as a PyFlink operator.
+- `FlinkStateSaver`: add LangGraph checkpointing to an existing keyed operator.
+
+Extracted from [langgraph4flink_examples](https://github.com/Sud0x67/langgraph4flink_examples).
+The current version is `0.1.0` and has **not yet been published to PyPI**.
+
+## Quick start
+
+The local examples require Python 3.11 and Java. The tested combination is Java 21,
+PyFlink 2.2.1, LangGraph 1.2.25, langgraph-checkpoint 4.3.2, and LangChain 1.5.2.
+Other versions allowed by the dependency ranges have not been tested individually.
+
+```bash
+git clone https://github.com/Sud0x67/lg-flink-state-saver.git
+cd lg-flink-state-saver
+python3.11 -m venv .venv
+source .venv/bin/activate
+pip install -e '.[flink,agent,dev]'
+```
+
+Alternatively, use uv:
+
+```bash
+uv sync --python 3.11 --extra flink --extra agent --extra dev
+```
+
+With uv, prefix the commands below with `uv run`, for example `uv run python` or
+`uv run pytest`.
+
+Start with the example that needs no model or API key:
+
+```bash
+python examples/graph_job.py
+```
+
+Its output includes `alice:1`, `bob:10`, and `alice:3`, demonstrating isolation
+between keys and accumulation across records for the same key.
+
+## Connect a real model
+
+The [agent example](examples/agent_job.py) uses a real model with tool calling to
+look up local shipping rates and remember the user's city. The complete job is:
+in-memory source → key by session → agent operator → print sink.
+
+Copy the configuration template on first use. If `.env` already exists, edit it
+instead of overwriting it:
+
+```bash
+cp -n .env.example .env
+```
+
+Configure `.env` in the project root:
+
+```dotenv
+OPENAI_API_KEY=your-api-key
+OPENAI_MODEL=your-model-name
+# Set this for an OpenAI-compatible service; omit it for the official service.
+# OPENAI_BASE_URL=https://your-endpoint/v1
+```
+
+```bash
+python examples/agent_job.py
+```
+
+The example loads `.env` from the project root regardless of the working directory.
+Existing environment variables take precedence. Missing credentials or a model name
+are reported before the JVM starts. Model requests have a 60-second timeout and
+up to two retries.
+
+Alice and Bob send interleaved messages. The output has this form; the wording
+depends on the model. The example prompts and responses are in Chinese:
+
+```json
+{"session_id": "alice", "answer": "杭州运费为8元。"}
+{"session_id": "bob", "answer": "上海运费为12元。"}
+{"session_id": "alice", "answer": "您刚才说住在杭州。"}
+```
+
+The last response recalls that Alice lives in Hangzhou. Shipping rates come from a
+local demo table; the model chooses the tool and generates the responses.
+
+`.env` is excluded from Git and distribution archives. On a cluster, install the
+dependencies and supply environment variables to every Python worker. The local
+`.env` file is not automatically distributed to remote workers.
+
+## Use an agent as an operator
+
+Given a `records` stream whose records contain `session_id` and `text`:
+
+```python
+from langchain.agents import create_agent
+from langchain_openai import ChatOpenAI
+from pyflink.common import Types
+
+from lg_flink_state_saver import LangGraphProcessFunction
+
+
+def build_agent(saver):
+    return create_agent(
+        ChatOpenAI(model="your-model"),
+        tools=[],
+        checkpointer=saver,
+    )
+
+
+result = (
+    records.key_by(lambda r: r["session_id"], key_type=Types.STRING())
+    .process(
+        LangGraphProcessFunction(
+            build_agent,
+            input_mapper=lambda r: {"messages": [{"role": "user", "content": r["text"]}]},
+            output_mapper=lambda r, s: s["messages"][-1].content,
+        ),
+        output_type=Types.STRING(),
+    )
+    .uid("my-agent-v1")
+)
+```
+
+`build_agent(saver)` runs once in each worker's `open()` method. Create model clients
+there and pass the supplied saver to `create_agent(checkpointer=...)` or
+`builder.compile(checkpointer=...)`. Factories and mappers must be serializable.
+
+Both mappers are optional. Without them, the operator passes each record directly
+to the graph and emits the complete graph result. Set `output_type` to match the
+actual output. Flink keys must be non-empty strings; each key maps to one LangGraph
+`thread_id`.
+
+## Integrate with an existing operator
+
+Use the saver in the lifecycle of a custom `KeyedProcessFunction`:
+
+```python
+from lg_flink_state_saver import FlinkStateSaver
+
+# open(runtime_context)
+self.saver = FlinkStateSaver.from_runtime_context(runtime_context)
+self.graph = builder.compile(checkpointer=self.saver)
+
+# process_element(value, ctx)
+result = self.saver.invoke(self.graph, graph_input, thread_id=ctx.get_current_key())
+
+# close()
+self.saver.close()
+```
+
+`invoke()` binds the current key and uses `durability="sync"`, so persistence writes
+finish before it returns. Pass metadata, recursion limits, checkpoint namespaces,
+or checkpoint IDs through `config=`.
+
+For history queries, interrupt/resume, or other graph methods, call
+`saver.bind(thread_id)` first, then execute the operation inside `saver.run(lambda: ...)`.
+Consume iterators such as `graph.stream()` and `saver.list()` fully inside that
+callback. Wait for any child tasks before the callback returns.
+
+Supported features include incremental channel blobs, idempotent pending writes,
+parallel nodes, subgraph namespaces, history queries, forks, and interrupt/resume.
+The default `JsonPlusSerializer` restricts deserialization of custom types. Supply
+a suitable serializer through `serde=` for custom types or encryption.
+
+## Recovery and limitations
+
+- Use the saver after `key_by()`. Each instance belongs to one operator worker and
+  cannot process multiple inputs concurrently. The graph runs on a worker thread;
+  the operator thread performs Flink state access. Only synchronous APIs are supported.
+- Production jobs need persistent checkpoint storage, a restart strategy, and
+  recoverable sources and sinks. Keep operator UIDs, key rules, `state_prefix`,
+  and max parallelism compatible when restoring.
+- Model calls and tool side effects are outside Flink transactions. Recovery may
+  repeat them. Tools that write to external systems must provide their own idempotency.
+- All checkpoint history for a key is retained by default, with no automatic
+  cleanup or TTL. Trimming messages reduces future state but does not delete old
+  checkpoints. Call `saver.clear_key()` on the operator thread for the current key
+  to remove its entire history.
+- Do not configure TTL on individual MapState entries: new checkpoints can still
+  reference older blobs. Implement whole-key expiration in a custom operator timer.
+- Examples use bounded sources and exit after running in a MiniCluster. The print
+  sink is not transactional. A short job can finish before its first checkpoint,
+  so these examples alone do not demonstrate failure recovery.
+- State names use `lg-flink-v1-*` and are not directly compatible with the original
+  examples' `langgraph-*-v2` layout. Plan a separate migration before replacing an
+  existing job.
+
+## Installation options and publishing
+
+After publication to PyPI:
+
+```bash
+pip install 'lg-flink-state-saver[flink,agent]'
+```
+
+The base package includes LangGraph and the saver. The `flink` extra adds PyFlink;
+`agent` adds LangChain, langchain-openai, and python-dotenv; `dev` adds testing and
+packaging tools. Omit `flink` if a compatible PyFlink installation is already
+available. Importing the base saver does not start a JVM.
+
+```bash
+pytest -m 'not integration'
+pytest -m integration  # Requires PyFlink and Java; starts a JVM, with no external model calls.
+ruff check .
+ruff format --check .
+python -m build
+python -m twine check --strict dist/*
+```
+
+See [RELEASING.md](RELEASING.md) for the GitHub Actions publishing setup.
+
+References: [LangGraph checkpoint API](https://reference.langchain.com/python/langgraph/checkpoints),
+[PyFlink keyed MapState](https://nightlies.apache.org/flink/flink-docs-release-2.2/api/python/reference/pyflink.datastream/api/pyflink.datastream.functions.RuntimeContext.get_map_state.html).

@@ -124,3 +124,20 @@ def test_runtime_context_factory_registers_versioned_descriptors():
         }
     finally:
         saver.close()
+
+
+def test_failed_bind_invalidates_previous_thread():
+    saver, storage = make_saver()
+    try:
+        graph = graph_for(saver)
+        saver.invoke(graph, {"amount": 1}, thread_id="a")
+        storage.current_key = "b"
+        saver.invoke(graph, {"amount": 10}, thread_id="b")
+        storage.current_key = "a"
+        with pytest.raises(ValueError, match="do not match"):
+            saver.bind("b")
+        with pytest.raises(ValueError, match="Bind the current Flink key"):
+            saver.get_tuple({"configurable": {"thread_id": "b"}})
+        assert saver.invoke(graph, {"amount": 2}, thread_id="a")["total"] == 3
+    finally:
+        saver.close()

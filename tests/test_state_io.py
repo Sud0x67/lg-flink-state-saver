@@ -84,3 +84,45 @@ def test_failed_state_mutation_does_not_poison_read_cache(monkeypatch, method):
         assert state.data["key"] == b"old"
     finally:
         io.close()
+
+
+@pytest.mark.parametrize("after_run", [False, True])
+def test_worker_access_outside_run_fails_instead_of_hanging(after_run):
+    from queue import Queue
+    from threading import Thread
+
+    io = StateIO()
+    errors = Queue()
+
+    def access():
+        try:
+            io.call(lambda: 42)
+        except RuntimeError as exc:
+            errors.put(str(exc))
+
+    try:
+        if after_run:
+            assert io.run(lambda: io.call(lambda: 42)) == 42
+        worker = Thread(target=access, daemon=True)
+        worker.start()
+        worker.join(timeout=2)
+        assert not worker.is_alive(), "Unserviced state request hung outside run()"
+        assert "active saver.run()" in errors.get_nowait()
+    finally:
+        io.close()
+
+
+def test_nested_run_and_close_during_run_fail_without_breaking_service():
+    io = StateIO()
+    try:
+        for operation, message in (
+            (lambda: io.run(lambda: None), "cannot be nested"),
+            (io.close, "during run"),
+        ):
+            with pytest.raises(RuntimeError, match=message):
+                io.run(lambda operation=operation: io.call(operation))
+            assert io.run(lambda: io.call(lambda: 42)) == 42
+    finally:
+        io.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        io.run(lambda: None)

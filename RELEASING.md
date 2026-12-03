@@ -1,43 +1,82 @@
-# 发布 lg-flink-state-saver
+# Publishing lg-flink-state-saver
 
-包的首次版本为 `0.1.0`，导入名为 `lg_flink_state_saver`。
-本地有构建产物不代表已经上传 PyPI；发布后需执行下面的安装验收。
+The distribution name is `lg-flink-state-saver`; the import name is
+`lg_flink_state_saver`. Version `0.1.0` has not yet been uploaded to PyPI.
+Pushing `main` runs CI only. Publishing requires an explicit version tag.
 
-## GitHub Actions Trusted Publishing（推荐）
+## Validate a release
 
-1. 将此独立项目推送到自己的 GitHub 仓库。
-2. 在 PyPI 账号的 [Publishing 页面](https://pypi.org/manage/account/publishing/)
-   添加 pending publisher：项目名 `lg-flink-state-saver`、自己的 GitHub owner / repo、
-   workflow 文件名 `publish.yml`、environment `pypi`。
-3. 在 GitHub 仓库创建名为 `pypi` 的 environment，与上述配置一致。
-4. 确认 CI 通过，更新 `pyproject.toml` 和包内 `__version__`，构建并检查。
-5. 创建并推送对应 tag，例如 `v0.1.0`。`publish.yml` 会检查 tag 与版本一致，
-   执行测试、构建、检查分发包，再通过 OIDC 发布到 PyPI。
-
-首次发布需要 PyPI 账号，且项目名必须可用。
-详见 [PyPI 首次 Trusted Publisher 配置](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)。
-
-## 本机手动上传
-
-在本机安全配置 Twine / 系统 keyring；不要把 token 写入仓库或聊天记录。
+Install the development, agent, and Flink extras, with Python 3.11 and Java 21.
+From the repository root, run:
 
 ```bash
+ruff check .
+ruff format --check .
+pytest
 python -m build
-python -m twine check dist/*
-python -m twine upload dist/lg_flink_state_saver-0.1.0*
+python -m twine check --strict dist/*
 ```
 
-如果使用环境变量，Twine 用户名为 `__token__`，密码来自 `TWINE_PASSWORD`。
-正式 PyPI 和 TestPyPI 的账号 / token 独立，按需先使用
-`python -m twine upload --repository testpypi ...` 试发布。
+The integration tests start a local Flink JVM and use a deterministic model; they
+do not call an external model service. For an optional live check, configure `.env`
+as described in the README and run `python examples/agent_job.py`.
 
-发布后，在新的 Python 3.11 虚拟环境验收：
+Keep the version in `pyproject.toml` and `src/lg_flink_state_saver/__init__.py` in
+sync. Use a clean `dist/` directory when preparing a later version so that old
+artifacts cannot be uploaded accidentally.
+
+## GitHub Actions Trusted Publishing
+
+The repository is [Sud0x67/lg-flink-state-saver](https://github.com/Sud0x67/lg-flink-state-saver).
+For the first release:
+
+1. Sign in to PyPI and add a pending publisher on the account's
+   [Publishing page](https://pypi.org/manage/account/publishing/).
+2. Enter the project name `lg-flink-state-saver`, GitHub owner `Sud0x67`, repository
+   `lg-flink-state-saver`, workflow filename `publish.yml`, and environment `pypi`.
+3. Create a GitHub environment named `pypi` in this repository.
+4. Confirm that CI passes and the release versions match, then explicitly create
+   and push the release tag:
+
+   ```bash
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+
+`.github/workflows/publish.yml` checks the version tag, runs lint and tests,
+builds and validates both distributions, and publishes them with OIDC.
+A PyPI API token is not required for this workflow. The project name must be
+available to the publishing account.
+
+See [PyPI's first-project Trusted Publisher guide](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/).
+
+## Manual upload
+
+Configure Twine credentials locally through a keyring or environment variables.
+Do not store tokens in the repository. For token authentication, use
+`TWINE_USERNAME=__token__` and supply the token through `TWINE_PASSWORD`.
+
+After validating the artifacts:
+
+```bash
+python -m twine upload dist/lg_flink_state_saver-0.1.0-py3-none-any.whl dist/lg_flink_state_saver-0.1.0.tar.gz
+```
+
+TestPyPI has separate credentials. To test an upload there, use
+`python -m twine upload --repository testpypi` with the same explicit artifact paths.
+
+## Verify the published package
+
+In a fresh Python 3.11 environment:
 
 ```bash
 pip install --index-url https://pypi.org/simple 'lg-flink-state-saver[flink,agent]==0.1.0'
 python -c 'from lg_flink_state_saver import FlinkStateSaver; print(FlinkStateSaver)'
-python examples/graph_job.py
 ```
 
-不要用 `--skip-existing` 掩盖部分发布失败；PyPI 上已上传的版本文件不可替换。
-修改代码后应递增版本重新发布。
+With Java available, run `examples/graph_job.py` from a checkout or the source
+archive. Examples are included in the source archive, not in the wheel.
+
+PyPI does not allow replacing uploaded files for an existing version. Do not use
+`--skip-existing` to hide a partial upload failure. Publish a new version when
+released code changes.

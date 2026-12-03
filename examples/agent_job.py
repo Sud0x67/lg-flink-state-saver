@@ -51,7 +51,7 @@ def main():
     load_dotenv(env_file, override=False)
     missing = [name for name in ("OPENAI_API_KEY", "OPENAI_MODEL") if not os.getenv(name)]
     if missing:
-        raise SystemExit(f"请在 {env_file} 或环境变量中配置：{', '.join(missing)}")
+        raise SystemExit(f"Set {', '.join(missing)} in {env_file} or environment variables")
     config = Configuration()
     config.set_string("python.executable", sys.executable)
     config.set_string("python.client.executable", sys.executable)

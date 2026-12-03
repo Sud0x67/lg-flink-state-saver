@@ -64,14 +64,20 @@ def test_pending_writes_survive_failure_and_restore():
         return ManagedGraph(builder.compile(checkpointer=saver), saver)
 
     saver, storage = make_saver("thread")
-    config = {"configurable": {"thread_id": "thread"}}
-    with pytest.raises(RuntimeError, match="transient"):
-        compile_graph(saver).invoke({}, config, durability="sync")
-    assert saver.get_tuple(config).pending_writes
-    restored, _ = make_saver("thread", storage.snapshot())
-    result = compile_graph(restored).invoke(None, config, durability="sync")
-    assert result == {"a": 1, "b": 2}
-    assert calls == {"a": 1, "b": 2}
+    try:
+        config = {"configurable": {"thread_id": "thread"}}
+        with pytest.raises(RuntimeError, match="transient"):
+            compile_graph(saver).invoke({}, config, durability="sync")
+        assert saver.get_tuple(config).pending_writes
+        restored, _ = make_saver("thread", storage.snapshot())
+        try:
+            result = compile_graph(restored).invoke(None, config, durability="sync")
+            assert result == {"a": 1, "b": 2}
+            assert calls == {"a": 1, "b": 2}
+        finally:
+            restored.close()
+    finally:
+        saver.close()
 
 
 def test_interrupt_resume_namespace_and_metadata():
@@ -83,20 +89,31 @@ def test_interrupt_resume_namespace_and_metadata():
     builder.add_edge(START, "approve")
     builder.add_edge("approve", END)
     saver, storage = make_saver("a")
-    config = {
-        "configurable": {"thread_id": "a", "checkpoint_ns": ""},
-        "metadata": {"tenant": "demo"},
-    }
-    ManagedGraph(builder.compile(checkpointer=saver), saver).invoke({"value": "initial"}, config)
-    restored, _ = make_saver("a", storage.snapshot())
-    result = ManagedGraph(builder.compile(checkpointer=restored), restored).invoke(
-        Command(resume="approved"), config
-    )
-    assert result["value"] == "approved"
-    checkpoints = list(restored.list(config, filter={"tenant": "demo"}))
-    assert checkpoints
-    assert len(list(restored.list(config, limit=1))) == 1
-    assert list(restored.list(config, limit=0)) == []
-    assert next(restored.list(config, before=checkpoints[0].config)).config == checkpoints[1].config
-    restored.delete_thread("a")
-    assert restored.get_tuple(config) is None
+    try:
+        config = {
+            "configurable": {"thread_id": "a", "checkpoint_ns": ""},
+            "metadata": {"tenant": "demo"},
+        }
+        ManagedGraph(builder.compile(checkpointer=saver), saver).invoke(
+            {"value": "initial"}, config
+        )
+        restored, _ = make_saver("a", storage.snapshot())
+        try:
+            result = ManagedGraph(builder.compile(checkpointer=restored), restored).invoke(
+                Command(resume="approved"), config
+            )
+            assert result["value"] == "approved"
+            checkpoints = list(restored.list(config, filter={"tenant": "demo"}))
+            assert checkpoints
+            assert len(list(restored.list(config, limit=1))) == 1
+            assert list(restored.list(config, limit=0)) == []
+            assert (
+                next(restored.list(config, before=checkpoints[0].config)).config
+                == checkpoints[1].config
+            )
+            restored.delete_thread("a")
+            assert restored.get_tuple(config) is None
+        finally:
+            restored.close()
+    finally:
+        saver.close()

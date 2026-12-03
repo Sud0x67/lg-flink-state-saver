@@ -39,7 +39,9 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
     """
 
     def __init__(self, states: dict, identity_state, *, serde=None) -> None:
-        super().__init__(serde=serde or JsonPlusSerializer(allowed_msgpack_modules=[]))
+        super().__init__(
+            serde=serde if serde is not None else JsonPlusSerializer(allowed_msgpack_modules=[])
+        )
         self.io = StateIO()
         self.tables = {name: StateTable(states[name], self.io) for name in TABLES}
         self.identity_state = identity_state
@@ -96,18 +98,22 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
     def bind(self, thread_id: str) -> None:
         """Select the current Flink key and discard all previous record caches."""
         self.io.assert_owner()
+        self._thread_id = None
         for table in self.tables.values():
             table.reset()
+        if not isinstance(thread_id, str) or not thread_id:
+            raise ValueError("thread_id must be a non-empty string")
         stored = self.identity_state.value()
         if stored is not None and stored != thread_id:
             raise ValueError("Flink key and LangGraph thread_id do not match")
-        self._thread_id = thread_id
         if stored is None:
             for table in self.tables.values():
                 table.clear()
             self.identity_state.update(thread_id)
+        self._thread_id = thread_id
 
     def run(self, operation):
+        self.io.assert_owner()
         try:
             return self.io.run(operation)
         finally:
