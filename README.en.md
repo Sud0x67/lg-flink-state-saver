@@ -156,18 +156,59 @@ self.saver.close()
 ```
 
 `invoke()` binds the current key and uses `durability="sync"`, so persistence writes
-finish before it returns. Pass metadata, recursion limits, checkpoint namespaces,
-or checkpoint IDs through `config=`.
+finish before it returns. Pass metadata, recursion limits, or checkpoint namespaces
+through `config=`. An explicit checkpoint ID must identify that namespace's latest checkpoint.
 
-For history queries, interrupt/resume, or other graph methods, call
+To inspect retained checkpoints or use other graph methods, call
 `saver.bind(thread_id)` first, then execute the operation inside `saver.run(lambda: ...)`.
 Consume iterators such as `graph.stream()` and `saver.list()` fully inside that
 callback. Wait for any child tasks before the callback returns.
 
 Supported features include incremental channel blobs, idempotent pending writes,
-parallel nodes, subgraph namespaces, history queries, forks, and interrupt/resume.
+parallel nodes, subgraph namespaces, and interrupt/resume.
 The default `JsonPlusSerializer` restricts deserialization of custom types. Supply
 a suitable serializer through `serde=` for custom types or encryption.
+
+## Latest recoverable state by default
+
+`LangGraphProcessFunction` and `saver.invoke()` use latest retention automatically:
+
+1. Execute the graph with synchronous persistence.
+2. After a successful return, call `prune(strategy="keep_latest")` on the operator thread.
+3. Retain the latest checkpoint and required blobs, pending writes, and indexes;
+   collect unreferenced data.
+
+Ordinary v4 checkpoints retain one latest record per live namespace. Completed
+transient subgraph namespaces are collected with their calling history, while
+`checkpointer=True` subgraphs keep their current state. Interrupted subgraphs remain
+resumable. `DeltaChannel` retains the ancestor chain and writes needed to replay
+from the nearest snapshot, so latest does not mean exactly one stored row.
+Legacy checkpoints may also need their direct parent. Imported subgraphs with
+unknown ownership are retained conservatively; unknown cross-language delta layouts
+retain their entire dependency chain.
+
+If execution raises, automatic pruning is skipped so successful nodes' pending
+writes remain available for retry. Pruning validates live blob and write references
+before deletion. Backend failures propagate to the caller for Flink recovery.
+Deleted checkpoints are unavailable for time travel or forks; `list()` exposes only
+retained recovery records.
+
+Low-level `put()` / `run()` operations do not trigger pruning. Custom integrations
+call it explicitly on the operator thread for the current key, after graph work
+has completely finished. Call `prune()` outside `run()`:
+
+```python
+saver.prune([thread_id], strategy="keep_latest")
+# When the application explicitly ends the entire session:
+saver.prune([thread_id], strategy="delete")
+```
+
+A saver can prune only its currently bound Flink key, not other keys in a batch.
+Pruning scans that key's state entries; allow for the initial cost when migrating
+a key with a large existing history. Latest retention bounds historical versions,
+not the size of the current message list. Trim or summarize messages separately.
+Cleanup affects current managed state; existing Flink checkpoints and savepoints
+remain subject to their own snapshot retention policies.
 
 ## Pydantic 2 and type checking
 
@@ -205,10 +246,9 @@ external APIs and arbitrary graph inputs, outputs, and channel values remain dyn
   and max parallelism compatible when restoring.
 - Model calls and tool side effects are outside Flink transactions. Recovery may
   repeat them. Tools that write to external systems must provide their own idempotency.
-- All checkpoint history for a key is retained by default, with no automatic
-  cleanup or TTL. Trimming messages reduces future state but does not delete old
-  checkpoints. Call `saver.clear_key()` on the operator thread for the current key
-  to remove its entire history.
+- `invoke()` prunes old history automatically; native Flink TTL remains disabled.
+  Applications decide when a session expires and call `saver.clear_key()` on the
+  operator thread for the current key to remove all saver state.
 - Do not configure TTL on individual MapState entries: new checkpoints can still
   reference older blobs. Implement whole-key expiration in a custom operator timer.
 - Examples use bounded sources and exit after running in a MiniCluster. The print

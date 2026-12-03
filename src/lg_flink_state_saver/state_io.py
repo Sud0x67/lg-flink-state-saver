@@ -35,6 +35,22 @@ class StateIO:
         if get_ident() != self.owner:
             raise RuntimeError("Flink state access must run on the operator thread")
 
+    def adopt_current_thread(self) -> None:
+        """Accept a PyFlink callback-thread handoff between graph invocations."""
+        with self._lifecycle:
+            if self._running:
+                raise RuntimeError("Cannot hand off state while graph execution is active")
+            self.owner = get_ident()
+
+    def assert_idle(self) -> None:
+        """Reject maintenance while graph execution can still access state."""
+        self.assert_owner()
+        with self._lifecycle:
+            if self._closed:
+                raise RuntimeError("StateIO is closed")
+            if self._running:
+                raise RuntimeError("State maintenance requires an idle operator thread")
+
     def call(self, operation: Callable[[], T]) -> T:
         """Execute an operation on the owner thread and return its result."""
         response: Future[T] | None = None
@@ -113,6 +129,11 @@ class StateTable:
         """Persist a row before updating its cached value."""
         self.io.call(lambda: self.state.put(key, value))
         self.cache[key] = value
+
+    def remove(self, key: str) -> None:
+        """Remove a managed row before invalidating its cached value."""
+        self.io.call(lambda: self.state.remove(key))
+        self.cache[key] = None
 
     def keys(self) -> set[str]:
         """Materialize managed-state keys on the operator thread."""

@@ -57,6 +57,9 @@ class MemoryMap:
             self.backend.check()
             yield key
 
+    def remove(self, key):
+        self.data.pop(key, None)
+
     def clear(self):
         self.data.clear()
 

@@ -21,6 +21,7 @@ class LangGraphProcessFunction(KeyedProcessFunction):
     graph_factory(saver) must compile the graph / create the agent with the supplied
     checkpointer. Factories and mappers must be serializable; construct clients
     inside the factory, never on the submission machine. Use string Flink keys.
+    Each successful invocation prunes old checkpoints and unreferenced blobs.
     """
 
     def __init__(

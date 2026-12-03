@@ -14,6 +14,13 @@ T = TypeVar("T")
 TableName = Literal["checkpoints", "blobs", "writes", "write_index", "heads"]
 
 
+class CheckpointKey(NamedTuple):
+    """The namespace and checkpoint ID identifying a stored checkpoint."""
+
+    namespace: str
+    checkpoint_id: str
+
+
 class CheckpointRecord(TypedDict):
     """Stored checkpoint row, before referenced channel blobs are restored."""
 
@@ -53,6 +60,10 @@ class StateMap(Protocol):
 
     def keys(self) -> Iterable[str]:
         """Iterate the current key's row identifiers."""
+        ...
+
+    def remove(self, key: str) -> None:
+        """Remove one row for the current Flink key, if present."""
         ...
 
     def clear(self) -> None:

@@ -63,7 +63,7 @@ def test_direct_put_and_clear_keep_read_cache_coherent():
         io.close()
 
 
-@pytest.mark.parametrize("method", ["put", "clear"])
+@pytest.mark.parametrize("method", ["put", "clear", "remove"])
 def test_failed_state_mutation_does_not_poison_read_cache(monkeypatch, method):
     storage = MemoryState()
     state = storage.maps["blobs"]
@@ -79,7 +79,12 @@ def test_failed_state_mutation_does_not_poison_read_cache(monkeypatch, method):
     monkeypatch.setattr(state, method, fail)
     try:
         with pytest.raises(RuntimeError, match="state service unavailable"):
-            io.run(lambda: table.put("key", b"unwritten") if method == "put" else table.clear())
+            operations = {
+                "put": lambda: table.put("key", b"unwritten"),
+                "clear": table.clear,
+                "remove": lambda: table.remove("key"),
+            }
+            io.run(operations[method])
         assert io.run(lambda: table.get("key")) == b"old"
         assert state.data["key"] == b"old"
     finally:
@@ -126,3 +131,18 @@ def test_nested_run_and_close_during_run_fail_without_breaking_service():
         io.close()
     with pytest.raises(RuntimeError, match="closed"):
         io.run(lambda: None)
+
+
+def test_remove_reaches_backend_and_invalidates_cached_rows():
+    storage = MemoryState()
+    io = StateIO()
+    table = StateTable(storage.maps["blobs"], io)
+    try:
+        table.put("key", b"stored")
+        assert table.get("key") == b"stored"
+        io.run(lambda: table.remove("key"))
+        assert not storage.maps["blobs"].data
+        assert table.get("key") is None
+        table.remove("key")  # Removing an absent row is idempotent.
+    finally:
+        io.close()

@@ -143,3 +143,26 @@ def test_failed_bind_invalidates_previous_thread():
         assert saver.invoke(graph, {"amount": 2}, thread_id="a")["total"] == 3
     finally:
         saver.close()
+
+
+def test_native_callback_handoff_between_records_is_safe_but_not_during_run():
+    from threading import get_ident
+
+    saver, storage = make_saver()
+    saver._allow_callback_handoff = True
+    graph = graph_for(saver)
+    try:
+        assert saver.invoke(graph, {"amount": 1}, thread_id="a")["total"] == 1
+
+        def next_bundle():
+            storage.owner = get_ident()
+            assert saver.invoke(graph, {"amount": 2}, thread_id="a")["total"] == 3
+            with pytest.raises(RuntimeError, match="execution is active"):
+                saver.run(saver.io.adopt_current_thread)
+            saver.close()
+
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(next_bundle).result(timeout=10)
+    finally:
+        storage.owner = get_ident()
+        saver.close()  # close is idempotent even on the final callback thread.

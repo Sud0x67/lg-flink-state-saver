@@ -22,7 +22,9 @@ from langgraph.checkpoint.base import (
 from langgraph.checkpoint.serde.base import SerializerProtocol
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 
+from ._retention import retained_checkpoints
 from ._types import (
+    CheckpointKey,
     CheckpointRecord,
     InvokableGraph,
     PendingWrite,
@@ -50,7 +52,8 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
     Call bind() before each input and run() around graph execution. State reads
     and mutations are serviced on the operator thread; mutations reach the
     PyFlink state API before returning. run() discards read caches when graph
-    execution ends. Only explicit list() queries scan historical checkpoint keys.
+    execution ends. invoke() prunes history after successful execution; list()
+    and prune() scan records for the currently bound key.
     """
 
     def __init__(
@@ -70,6 +73,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
         self.identity_state = identity_state
         self._lock = RLock()
         self._thread_id: str | None = None
+        self._allow_callback_handoff = False
 
     @classmethod
     def from_runtime_context(
@@ -83,6 +87,8 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
 
         Keep state_prefix and the operator UID stable across restore. Do not add
         per-entry TTL: checkpoints may reference older, unchanged channel blobs.
+        Native callback threads may change between bundles; ownership handoff
+        is permitted only when no graph invocation is active.
         """
         from pyflink.common import Types
         from pyflink.datastream.state import MapStateDescriptor, ValueStateDescriptor
@@ -102,7 +108,11 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
         identity = runtime_context.get_state(
             ValueStateDescriptor(f"{state_prefix}-thread", Types.STRING())
         )
-        return cls(states, identity, serde=serde)
+        saver = cls(states, identity, serde=serde)
+        # PyFlink can dispatch successive bundles (and close) on different
+        # harness threads. Hand off only at quiescent operator API boundaries.
+        saver._allow_callback_handoff = True
+        return saver
 
     def invoke(
         self,
@@ -116,7 +126,8 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
         """Bind the current key and synchronously invoke a graph or agent.
 
         Call on the operator thread after key_by(). thread_id must map one-to-one
-        to the Flink key. All persistence finishes before this method returns.
+        to the Flink key. After successful execution, prune to latest recoverable
+        state. Execution failures retain their checkpoints and pending writes.
         """
         if not isinstance(thread_id, str) or not thread_id:
             raise ValueError("thread_id must be a non-empty string")
@@ -129,12 +140,25 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
         configurable["thread_id"] = thread_id
         merged["configurable"] = configurable
         self.bind(thread_id)
+        requested = configurable.get("checkpoint_id")
+        if requested is not None:
+            namespace = configurable.get("checkpoint_ns", "")
+            if requested != self._read("heads", namespace):
+                raise ValueError("latest retention can invoke only the latest checkpoint_id")
         kwargs["durability"] = "sync"
-        return self.run(lambda: graph.invoke(value, merged, **kwargs))
+        result = self.run(lambda: graph.invoke(value, merged, **kwargs))
+        self.prune([thread_id], strategy="keep_latest")
+        return result
+
+    def _enter_callback(self) -> None:
+        """Follow native callback handoffs while keeping custom backends strict."""
+        if self._allow_callback_handoff:
+            self.io.adopt_current_thread()
+        self.io.assert_owner()
 
     def bind(self, thread_id: str) -> None:
         """Select the current Flink key and discard all previous record caches."""
-        self.io.assert_owner()
+        self._enter_callback()
         self._thread_id = None
         for table in self.tables.values():
             table.reset()
@@ -160,7 +184,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
 
     def clear_key(self) -> None:
         """Expire a whole key on its operator thread, retaining no dangling blobs."""
-        self.io.assert_owner()
+        self._enter_callback()
         for table in self.tables.values():
             table.clear()
         self.identity_state.clear()
@@ -168,6 +192,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
 
     def close(self) -> None:
         """Shut down the graph executor on the operator thread."""
+        self._enter_callback()
         self.io.close()
 
     def _decode(self, raw: bytes) -> Any:
@@ -349,6 +374,92 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
             count += 1
             if limit is not None and count >= limit:
                 break
+
+    def prune(self, thread_ids: Sequence[str], *, strategy: str = "keep_latest") -> None:
+        """Prune the bound key on an idle operator thread.
+
+        keep_latest retains recovery dependencies, including live subgraphs and
+        delta ancestors. delete clears all checkpoint tables. Call outside run();
+        invoke() automatically prunes only after successful graph execution.
+        """
+        self._enter_callback()
+        self.io.assert_idle()
+        if strategy not in ("keep_latest", "delete"):
+            raise ValueError("strategy must be 'keep_latest' or 'delete'")
+        if not thread_ids:
+            return
+        with self._lock:
+            if (
+                self._thread_id is None
+                or any(t != self._thread_id for t in thread_ids)
+                or self.identity_state.value() != self._thread_id
+            ):
+                raise ValueError("Can only prune the currently bound Flink key")
+            if strategy == "delete":
+                self.delete_thread(self._thread_id)
+                return
+            try:
+                self._prune_latest()
+            finally:
+                for table in self.tables.values():
+                    table.reset()
+
+    def _prune_latest(self) -> None:
+        """Plan and validate reachable rows before deleting any state."""
+        existing = {name: table.keys() for name, table in self.tables.items()}
+        rows: dict[CheckpointKey, CheckpointRecord] = {}
+        for key in existing["checkpoints"]:
+            row = self._read("checkpoints", key)
+            if row is None:
+                raise RuntimeError("Checkpoint disappeared while planning retention")
+            rows[CheckpointKey(*json.loads(key))] = row
+        heads: dict[str, str] = {}
+        for namespace in existing["heads"]:
+            head = self._read("heads", namespace)
+            if head is None:
+                raise RuntimeError("Checkpoint head disappeared while planning retention")
+            heads[namespace] = head
+        kept = retained_checkpoints(rows, heads)
+        record_keys = {_key(*key) for key in kept}
+        blob_keys: set[str] = set()
+        write_keys: set[str] = set()
+        for checkpoint_key in kept:
+            row = rows[checkpoint_key]
+            for channel in row["blob_channels"]:
+                version = row["checkpoint"]["channel_versions"][channel]
+                blob_keys.add(_key(checkpoint_key.namespace, channel, version))
+            index: list[str] = self._read("write_index", _key(*checkpoint_key)) or []
+            write_keys.update(index)
+
+        # Broken live references must fail before any state is mutated.
+        if not blob_keys.issubset(existing["blobs"]):
+            raise RuntimeError("Retained checkpoint references a missing channel blob")
+        if not write_keys.issubset(existing["writes"]):
+            raise RuntimeError("Retained checkpoint references a missing pending write")
+        for checkpoint_key in kept:
+            row = rows[checkpoint_key]
+            parent = row["parent"]
+            if parent is not None and CheckpointKey(checkpoint_key.namespace, parent) not in kept:
+                self._write("checkpoints", _key(*checkpoint_key), {**row, "parent": None})
+        live = {
+            "checkpoints": record_keys,
+            "blobs": blob_keys,
+            "writes": write_keys,
+            "write_index": record_keys,
+            "heads": {key.namespace for key in kept},
+        }
+        # Remove obsolete heads before their rows, and rows before their blobs.
+        # A backend error can then be retried without dangling live references.
+        sweep_order: tuple[TableName, ...] = (
+            "heads",
+            "checkpoints",
+            "write_index",
+            "writes",
+            "blobs",
+        )
+        for name in sweep_order:
+            for key in existing[name] - live[name]:
+                self.tables[name].remove(key)
 
     def delete_thread(self, thread_id: str) -> None:
         """Delete all checkpoint history for the currently bound thread."""

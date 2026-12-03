@@ -143,15 +143,48 @@ self.saver.close()
 ```
 
 `invoke()` 自动绑定当前 key，并使用 `durability="sync"`，确保持久化写入完成后才返回。
-可通过 `config=` 传入 metadata、递归限制、checkpoint namespace 或 checkpoint id。
+可通过 `config=` 传入 metadata、递归限制和 checkpoint namespace。
+如果显式指定 checkpoint id，必须是该 namespace 当前最新的 ID。
 
-需要读取历史、处理 interrupt/resume 或使用其他图接口时，先 `saver.bind(thread_id)`，
+需要检查保留的 checkpoint 或使用其他图接口时，先 `saver.bind(thread_id)`，
 再将操作放在 `saver.run(lambda: ...)` 中。`graph.stream()`、`saver.list()` 等迭代器
 必须在回调内完整消费；回调返回前必须等待其创建的子任务结束。
 
-支持增量 channel blob、幂等 pending writes、并行节点、子图 namespace、历史查询、
-分支和 interrupt/resume。默认使用限制自定义类型反序列化的 `JsonPlusSerializer`；
+支持增量 channel blob、幂等 pending writes、并行节点、子图 namespace 和 interrupt/resume。
+默认使用限制自定义类型反序列化的 `JsonPlusSerializer`；
 需要自定义类型或加密时，可通过 `serde=` 传入合适的序列化器。
+
+## 默认只保留最新可恢复状态
+
+`LangGraphProcessFunction` 和 `saver.invoke()` 默认采用 latest 策略，无需额外配置：
+
+1. 使用同步持久化执行 graph。
+2. 正常返回后，在当前 key 的算子线程执行 `prune(strategy="keep_latest")`。
+3. 保留最新 checkpoint 及其需要的 blob、pending writes 和索引，回收无引用数据。
+
+普通 v4 checkpoint 每个存活 namespace 保留一个最新记录；已完成的临时子图 namespace
+随其调用历史一并回收，`checkpointer=True` 的持久子图保留当前状态。
+中断中的子图可继续恢复。`DeltaChannel` 保留回放到最近快照所需的祖先和 writes，
+因此 latest 不保证底层始终只有一条记录。旧版 checkpoint 也可能需要保留直接父记录。
+无法确认归属的导入子图数据会保守保留；未知的跨语言增量格式保留整条依赖链。
+
+执行抛出异常时不会自动裁剪，成功节点的 pending writes 可供恢复后重试。
+清理前会检查保留记录引用的 blob 和 writes；状态后端错误会向调用方传播，应由 Flink 恢复。
+已清理的 checkpoint 不支持历史回放或分支，`list()` 仅能查看保留的恢复记录。
+
+使用底层 `put()` / `run()` 自行编排时，不会自动触发裁剪。在图操作完全结束后，
+于当前 key 的算子线程上显式调用；`prune()` 必须放在 `run()` 外部：
+
+```python
+saver.prune([thread_id], strategy="keep_latest")
+# 业务明确结束整个会话时：
+saver.prune([thread_id], strategy="delete")
+```
+
+一个 saver 只能访问当前绑定的 Flink key，不能在一次调用中清理其他 key。
+每次裁剪扫描当前 key 的状态条目；首次处理已有大量历史的 key 时，需预留相应开销。
+latest 限制历史版本的积累，不会截短最新消息内容；消息仍需按业务需要裁剪或摘要。
+清理作用于当前托管状态，已有的 Flink checkpoint / savepoint 仍由其快照保留策略管理。
 
 ## Pydantic 2 与类型检查
 
@@ -184,9 +217,8 @@ Ruff 检查命名、导入、类型标注和 PEP 257 文档字符串；Mypy 检�
   恢复时保持算子 UID、key 规则、`state_prefix` 和 max parallelism 兼容。
 - LLM 调用和工具副作用不属于 Flink 的事务。恢复可能重新调用模型或工具；
   对外部系统执行写入的工具应自行保证幂等。
-- 默认保留当前 key 的全部 checkpoint 历史，没有自动清理或 TTL。
-  限制消息历史只能减小后续状态，不能删除旧 checkpoint。
-  在当前 key 的算子线程调用 `saver.clear_key()` 可清除该 key 的全部历史。
+- 默认由 `invoke()` 清理旧历史；Flink 原生 TTL 保持关闭。
+  会话到期由应用自行判断，在当前 key 的算子线程调用 `saver.clear_key()` 清除全部 saver 状态。
 - 不要给单独的 MapState 条目配置 TTL：新 checkpoint 可能仍引用旧 blob。
   需要超时清理时，在自定义算子的 timer 中按整个 key 清除状态。
 - 示例使用有界 Source，在 MiniCluster 上运行后退出。Print Sink 不提供事务输出；
