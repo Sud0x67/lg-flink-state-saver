@@ -22,7 +22,14 @@ from langgraph.checkpoint.base import (
 from langgraph.checkpoint.serde.base import SerializerProtocol
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 
-from ._types import InvokableGraph, StateMap, ThreadIdentity
+from ._types import (
+    CheckpointRecord,
+    InvokableGraph,
+    PendingWrite,
+    StateMap,
+    TableName,
+    ThreadIdentity,
+)
 from .state_io import StateIO, StateTable
 
 if TYPE_CHECKING:
@@ -30,10 +37,10 @@ if TYPE_CHECKING:
 
 T = TypeVar("T")
 
-TABLES = ("checkpoints", "blobs", "writes", "write_index", "heads")
+TABLES: tuple[TableName, ...] = ("checkpoints", "blobs", "writes", "write_index", "heads")
 
 
-def _key(*parts: Any) -> str:
+def _key(*parts: str | int | float) -> str:
     return json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -57,7 +64,9 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
             serde=serde if serde is not None else JsonPlusSerializer(allowed_msgpack_modules=[])
         )
         self.io = StateIO()
-        self.tables = {name: StateTable(states[name], self.io) for name in TABLES}
+        self.tables: dict[TableName, StateTable] = {
+            name: StateTable(states[name], self.io) for name in TABLES
+        }
         self.identity_state = identity_state
         self._lock = RLock()
         self._thread_id: str | None = None
@@ -162,19 +171,29 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
         self.io.close()
 
     def _decode(self, raw: bytes) -> Any:
+        """Deserialize a payload, which may contain arbitrary channel values."""
         kind, separator, payload = raw.partition(b"\0")
         if not separator:
             raise ValueError("Invalid serialized state entry")
         return self.serde.loads_typed((kind.decode("utf-8"), payload))
 
-    def _read(self, table: str, key: str) -> Any:
+    def _read(self, table: TableName, key: str) -> Any:
+        """Read a decoded row; its schema depends on the selected table."""
         raw = self.tables[table].get(key)
         return self._decode(raw) if raw is not None else None
 
-    def _write(self, table: str, key: str, value: Any) -> None:
+    def _write(self, table: TableName, key: str, value: Any) -> None:
+        """Serialize and persist a row on the operator thread."""
         kind, payload = self.serde.dumps_typed(value)
         # MapState accepts bytes directly; there is no JSON document constraint.
         self.tables[table].put(key, kind.encode("utf-8") + b"\0" + payload)
+
+    def _read_pending_write(self, key: str) -> PendingWrite:
+        """Give a stored write's positional fields names for in-memory use."""
+        row = self._read("writes", key)
+        if row is None:
+            raise RuntimeError("Checkpoint references a missing pending write")
+        return PendingWrite(*row)
 
     def get_next_version(self, current: str | None, channel: None) -> str:
         """Generate a monotonic channel version that is unique across forks."""
@@ -206,7 +225,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
             checkpoint_id = checkpoint_id or self._read("heads", ns)
             if checkpoint_id is None:
                 return None
-            row = self._read("checkpoints", _key(ns, checkpoint_id))
+            row: CheckpointRecord | None = self._read("checkpoints", _key(ns, checkpoint_id))
             if row is None:
                 return None
             checkpoint = row["checkpoint"]
@@ -216,17 +235,15 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
                 if raw is None:
                     raise RuntimeError("Checkpoint references a missing channel blob")
                 checkpoint["channel_values"][channel] = self._decode(raw)
-            index = self._read("write_index", _key(ns, checkpoint_id)) or []
-            writes = [self._read("writes", entry) for entry in index]
-            if any(write is None for write in writes):
-                raise RuntimeError("Checkpoint references a missing pending write")
-            writes.sort(key=lambda w: writes_sort_key(w[3], w[0], w[4]))
+            index: list[str] = self._read("write_index", _key(ns, checkpoint_id)) or []
+            writes = [self._read_pending_write(entry) for entry in index]
+            writes.sort(key=lambda w: writes_sort_key(w.task_path, w.task_id, w.write_index))
             return CheckpointTuple(
                 config=self._config(thread, ns, checkpoint_id),
                 checkpoint=checkpoint,
                 metadata=row["metadata"],
                 parent_config=self._config(thread, ns, row["parent"]) if row["parent"] else None,
-                pending_writes=[(w[0], w[1], w[2]) for w in writes],
+                pending_writes=[(w.task_id, w.channel, w.value) for w in writes],
             )
 
     def put(
@@ -242,7 +259,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
             checkpoint_id = checkpoint["id"]
             copy = checkpoint.copy()
             copy["channel_values"] = {}
-            blob_channels = []
+            blob_channels: list[str] = []
             for channel, value in checkpoint["channel_values"].items():
                 if value is None or isinstance(value, (str, int, float, bool)):
                     copy["channel_values"][channel] = value
@@ -251,17 +268,14 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
                     if channel in new_versions:
                         version = checkpoint["channel_versions"][channel]
                         self._write("blobs", _key(ns, channel, version), value)
-            self._write(
-                "checkpoints",
-                _key(ns, checkpoint_id),
-                {
-                    "checkpoint": copy,
-                    "blob_channels": blob_channels,
-                    "metadata": get_checkpoint_metadata(config, metadata),
-                    "parent": parent,
-                },
-            )
-            head = self._read("heads", ns)
+            row: CheckpointRecord = {
+                "checkpoint": copy,
+                "blob_channels": blob_channels,
+                "metadata": get_checkpoint_metadata(config, metadata),
+                "parent": parent,
+            }
+            self._write("checkpoints", _key(ns, checkpoint_id), row)
+            head: str | None = self._read("heads", ns)
             if head is None or checkpoint_id > head:
                 self._write("heads", ns, checkpoint_id)
             return self._config(thread, ns, checkpoint_id)
@@ -279,7 +293,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
             if checkpoint_id is None:
                 raise ValueError("Pending writes require checkpoint_id")
             index_key = _key(ns, checkpoint_id)
-            index = self._read("write_index", index_key) or []
+            index: list[str] = self._read("write_index", index_key) or []
             changed = False
             for position, (channel, value) in enumerate(writes):
                 idx = WRITES_IDX_MAP.get(channel, position)

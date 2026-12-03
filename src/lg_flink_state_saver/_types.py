@@ -2,10 +2,42 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from typing import Any, Protocol
+from collections.abc import Callable, Iterable
+from concurrent.futures import Future
+from typing import Any, Generic, Literal, NamedTuple, Protocol, TypedDict, TypeVar
 
 from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import Checkpoint, CheckpointMetadata
+
+T = TypeVar("T")
+
+TableName = Literal["checkpoints", "blobs", "writes", "write_index", "heads"]
+
+
+class CheckpointRecord(TypedDict):
+    """Stored checkpoint row, before referenced channel blobs are restored."""
+
+    checkpoint: Checkpoint
+    blob_channels: list[str]
+    metadata: CheckpointMetadata
+    parent: str | None
+
+
+class PendingWrite(NamedTuple):
+    """A decoded task write; persisted as a plain list for compatibility."""
+
+    task_id: str
+    channel: str
+    value: Any
+    task_path: str
+    write_index: int
+
+
+class StateRequest(NamedTuple, Generic[T]):
+    """An owner-thread operation paired with its result future."""
+
+    operation: Callable[[], T]
+    response: Future[T]
 
 
 class StateMap(Protocol):

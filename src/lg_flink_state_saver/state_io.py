@@ -9,7 +9,7 @@ from queue import Queue
 from threading import Lock, get_ident
 from typing import Any, TypeVar
 
-from ._types import StateMap
+from ._types import StateMap, StateRequest
 
 T = TypeVar("T")
 
@@ -23,7 +23,7 @@ class StateIO:
 
     def __init__(self) -> None:
         self.owner = get_ident()
-        self.requests: Queue[tuple[Callable[[], Any], Future[Any]] | None] = Queue()
+        self.requests: Queue[StateRequest[Any] | None] = Queue()
         self._lifecycle = Lock()
         self._running = False
         self._accepting = False
@@ -45,7 +45,7 @@ class StateIO:
                 if not self._accepting:
                     raise RuntimeError("Worker state access requires an active saver.run()")
                 pending: Future[T] = Future()
-                self.requests.put((operation, pending))
+                self.requests.put(StateRequest(operation, pending))
                 response = pending
         return operation() if response is None else response.result()
 
@@ -72,11 +72,10 @@ class StateIO:
                 request = self.requests.get()
                 if request is None:
                     return result.result()
-                state_operation, state_response = request
                 try:
-                    state_response.set_result(state_operation())
+                    request.response.set_result(request.operation())
                 except BaseException as exc:  # noqa: BLE001 - propagate RPC failures
-                    state_response.set_exception(exc)
+                    request.response.set_exception(exc)
         finally:
             with self._lifecycle:
                 self._running = self._accepting = False
