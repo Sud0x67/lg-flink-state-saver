@@ -30,8 +30,12 @@ pip install -e '.[flink,agent,dev]'
 Alternatively, use uv:
 
 ```bash
-uv sync --python 3.11 --extra flink --extra agent --extra dev
+uv sync --locked --python 3.11 --extra flink --extra agent --extra dev
 ```
+
+The repository includes `uv.lock` to reproduce dependencies for the examples and
+development environment. `--locked` checks that it matches `pyproject.toml`.
+When installing this package with pip, dependency ranges come from `pyproject.toml`.
 
 With uv, prefix the commands below with `uv run`, for example `uv run python` or
 `uv run pytest`.
@@ -305,8 +309,6 @@ mypy
 python -m build
 python -m twine check --strict dist/*
 ```
-
-See [RELEASING.md](RELEASING.md) for the GitHub Actions publishing setup.
 
 References: [LangGraph checkpoint API](https://reference.langchain.com/python/langgraph/checkpoints),
 [PyFlink keyed MapState](https://nightlies.apache.org/flink/flink-docs-release-2.2/api/python/reference/pyflink.datastream/api/pyflink.datastream.functions.RuntimeContext.get_map_state.html).

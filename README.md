@@ -29,8 +29,11 @@ pip install -e '.[flink,agent,dev]'
 也可以使用 uv：
 
 ```bash
-uv sync --python 3.11 --extra flink --extra agent --extra dev
+uv sync --locked --python 3.11 --extra flink --extra agent --extra dev
 ```
+
+仓库包含 `uv.lock`，用于复现示例和开发环境的依赖版本；`--locked` 会检查锁文件与
+`pyproject.toml` 是否一致。通过 pip 安装本包时，依赖范围仍由 `pyproject.toml` 声明。
 
 使用 uv 时，将下面的 `python`、`pytest` 等命令写为 `uv run python`、`uv run pytest`。
 
@@ -269,8 +272,6 @@ mypy
 python -m build
 python -m twine check --strict dist/*
 ```
-
-GitHub Actions 发布配置见 [RELEASING.md](RELEASING.md)（英文）。
 
 参考：[LangGraph checkpoint 接口](https://reference.langchain.com/python/langgraph/checkpoints)、
 [PyFlink keyed MapState](https://nightlies.apache.org/flink/flink-docs-release-2.2/api/python/reference/pyflink.datastream/api/pyflink.datastream.functions.RuntimeContext.get_map_state.html)。
