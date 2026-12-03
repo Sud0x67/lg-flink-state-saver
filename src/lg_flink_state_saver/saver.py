@@ -1,0 +1,298 @@
+"""Flink managed-state saver with versioned records, cached reads and direct state writes."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator, Sequence
+from threading import RLock
+from typing import Any
+from uuid import uuid4
+
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import (
+    WRITES_IDX_MAP,
+    BaseCheckpointSaver,
+    Checkpoint,
+    CheckpointMetadata,
+    CheckpointTuple,
+    get_checkpoint_metadata,
+    writes_sort_key,
+)
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+from lg_flink_state_saver.state_io import StateIO, StateTable
+
+TABLES = ("checkpoints", "blobs", "writes", "write_index", "heads")
+
+
+def _key(*parts: Any) -> str:
+    return json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
+
+
+class FlinkStateSaver(BaseCheckpointSaver[str]):
+    """One thread per Flink key; namespaces and channel versions are separate rows.
+
+    Call bind() before each input and run() around graph execution. State reads
+    and mutations are serviced on the operator thread; mutations reach the
+    PyFlink state API before returning. run() discards read caches when graph
+    execution ends. Only explicit list() queries scan historical checkpoint keys.
+    """
+
+    def __init__(self, states: dict, identity_state, *, serde=None) -> None:
+        super().__init__(serde=serde or JsonPlusSerializer(allowed_msgpack_modules=[]))
+        self.io = StateIO()
+        self.tables = {name: StateTable(states[name], self.io) for name in TABLES}
+        self.identity_state = identity_state
+        self._lock = RLock()
+        self._thread_id = None
+
+    @classmethod
+    def from_runtime_context(cls, runtime_context, *, state_prefix="lg-flink-v1", serde=None):
+        """Create managed state in a keyed operator's open() method.
+
+        Keep state_prefix and the operator UID stable across restore. Do not add
+        per-entry TTL: checkpoints may reference older, unchanged channel blobs.
+        """
+        from pyflink.common import Types
+        from pyflink.datastream.state import MapStateDescriptor, ValueStateDescriptor
+
+        if not isinstance(state_prefix, str) or not state_prefix.strip():
+            raise ValueError("state_prefix must be a non-empty string")
+        states = {
+            name: runtime_context.get_map_state(
+                MapStateDescriptor(
+                    f"{state_prefix}-{name}",
+                    Types.STRING(),
+                    Types.PRIMITIVE_ARRAY(Types.BYTE()),
+                )
+            )
+            for name in TABLES
+        }
+        identity = runtime_context.get_state(
+            ValueStateDescriptor(f"{state_prefix}-thread", Types.STRING())
+        )
+        return cls(states, identity, serde=serde)
+
+    def invoke(self, graph, value, *, thread_id: str, config=None, **kwargs):
+        """Bind the current key and synchronously invoke a graph or agent.
+
+        Call on the operator thread after key_by(). thread_id must map one-to-one
+        to the Flink key. All persistence finishes before this method returns.
+        """
+        if not isinstance(thread_id, str) or not thread_id:
+            raise ValueError("thread_id must be a non-empty string")
+        merged = dict(config or {})
+        configurable = dict(merged.get("configurable", {}))
+        if configurable.get("thread_id", thread_id) != thread_id:
+            raise ValueError("config thread_id does not match the current Flink key")
+        if kwargs.get("durability", "sync") != "sync":
+            raise ValueError("Flink invocation requires durability='sync'")
+        configurable["thread_id"] = thread_id
+        merged["configurable"] = configurable
+        self.bind(thread_id)
+        kwargs["durability"] = "sync"
+        return self.run(lambda: graph.invoke(value, merged, **kwargs))
+
+    def bind(self, thread_id: str) -> None:
+        """Select the current Flink key and discard all previous record caches."""
+        self.io.assert_owner()
+        for table in self.tables.values():
+            table.reset()
+        stored = self.identity_state.value()
+        if stored is not None and stored != thread_id:
+            raise ValueError("Flink key and LangGraph thread_id do not match")
+        self._thread_id = thread_id
+        if stored is None:
+            for table in self.tables.values():
+                table.clear()
+            self.identity_state.update(thread_id)
+
+    def run(self, operation):
+        try:
+            return self.io.run(operation)
+        finally:
+            for table in self.tables.values():
+                table.reset()
+
+    def clear_key(self):
+        """Expire a whole key on its operator thread, retaining no dangling blobs."""
+        self.io.assert_owner()
+        for table in self.tables.values():
+            table.clear()
+        self.identity_state.clear()
+        self._thread_id = None
+
+    def close(self):
+        self.io.close()
+
+    def _decode(self, raw: bytes):
+        kind, separator, payload = raw.partition(b"\0")
+        if not separator:
+            raise ValueError("Invalid serialized state entry")
+        return self.serde.loads_typed((kind.decode("utf-8"), payload))
+
+    def _read(self, table: str, key: str):
+        raw = self.tables[table].get(key)
+        return self._decode(raw) if raw is not None else None
+
+    def _write(self, table: str, key: str, value):
+        kind, payload = self.serde.dumps_typed(value)
+        # MapState accepts bytes directly; there is no JSON document constraint.
+        self.tables[table].put(key, kind.encode("utf-8") + b"\0" + payload)
+
+    def get_next_version(self, current: str | None, channel: None) -> str:
+        # Two forks from the same checkpoint must never share the same blob key.
+        counter = int(current.split(".", 1)[0]) if current is not None else 0
+        return f"{counter + 1:032}.{uuid4().hex}"
+
+    def _identity(self, config: RunnableConfig) -> tuple[str, str, str | None]:
+        cfg = config["configurable"]
+        thread = str(cfg["thread_id"])
+        if thread != self._thread_id:
+            raise ValueError("Bind the current Flink key before accessing its checkpointer")
+        return thread, cfg.get("checkpoint_ns", ""), cfg.get("checkpoint_id")
+
+    @staticmethod
+    def _config(thread: str, ns: str, checkpoint_id: str) -> RunnableConfig:
+        return {
+            "configurable": {
+                "thread_id": thread,
+                "checkpoint_ns": ns,
+                "checkpoint_id": checkpoint_id,
+            }
+        }
+
+    def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        with self._lock:
+            thread, ns, checkpoint_id = self._identity(config)
+            checkpoint_id = checkpoint_id or self._read("heads", ns)
+            if checkpoint_id is None:
+                return None
+            row = self._read("checkpoints", _key(ns, checkpoint_id))
+            if row is None:
+                return None
+            checkpoint = row["checkpoint"]
+            for channel in row["blob_channels"]:
+                version = checkpoint["channel_versions"][channel]
+                raw = self.tables["blobs"].get(_key(ns, channel, version))
+                if raw is None:
+                    raise RuntimeError("Checkpoint references a missing channel blob")
+                checkpoint["channel_values"][channel] = self._decode(raw)
+            index = self._read("write_index", _key(ns, checkpoint_id)) or []
+            writes = [self._read("writes", entry) for entry in index]
+            if any(write is None for write in writes):
+                raise RuntimeError("Checkpoint references a missing pending write")
+            writes.sort(key=lambda w: writes_sort_key(w[3], w[0], w[4]))
+            return CheckpointTuple(
+                config=self._config(thread, ns, checkpoint_id),
+                checkpoint=checkpoint,
+                metadata=row["metadata"],
+                parent_config=self._config(thread, ns, row["parent"]) if row["parent"] else None,
+                pending_writes=[(w[0], w[1], w[2]) for w in writes],
+            )
+
+    def put(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: dict,
+    ) -> RunnableConfig:
+        with self._lock:
+            thread, ns, parent = self._identity(config)
+            checkpoint_id = checkpoint["id"]
+            copy = checkpoint.copy()
+            copy["channel_values"] = {}
+            blob_channels = []
+            for channel, value in checkpoint["channel_values"].items():
+                if value is None or isinstance(value, (str, int, float, bool)):
+                    copy["channel_values"][channel] = value
+                else:
+                    blob_channels.append(channel)
+                    if channel in new_versions:
+                        version = checkpoint["channel_versions"][channel]
+                        self._write("blobs", _key(ns, channel, version), value)
+            self._write(
+                "checkpoints",
+                _key(ns, checkpoint_id),
+                {
+                    "checkpoint": copy,
+                    "blob_channels": blob_channels,
+                    "metadata": get_checkpoint_metadata(config, metadata),
+                    "parent": parent,
+                },
+            )
+            head = self._read("heads", ns)
+            if head is None or checkpoint_id > head:
+                self._write("heads", ns, checkpoint_id)
+            return self._config(thread, ns, checkpoint_id)
+
+    def put_writes(
+        self,
+        config: RunnableConfig,
+        writes: Sequence[tuple[str, Any]],
+        task_id: str,
+        task_path: str = "",
+    ) -> None:
+        with self._lock:
+            _, ns, checkpoint_id = self._identity(config)
+            if checkpoint_id is None:
+                raise ValueError("Pending writes require checkpoint_id")
+            index_key = _key(ns, checkpoint_id)
+            index = self._read("write_index", index_key) or []
+            changed = False
+            for position, (channel, value) in enumerate(writes):
+                idx = WRITES_IDX_MAP.get(channel, position)
+                key = _key(ns, checkpoint_id, task_id, idx)
+                if idx >= 0 and key in index:
+                    continue
+                self._write("writes", key, [task_id, channel, value, task_path, idx])
+                if key not in index:
+                    index.append(key)
+                    changed = True
+            if changed:
+                self._write("write_index", index_key, index)
+
+    def list(
+        self,
+        config: RunnableConfig | None,
+        *,
+        filter: dict | None = None,
+        before: RunnableConfig | None = None,
+        limit: int | None = None,
+    ) -> Iterator[CheckpointTuple]:
+        if limit is not None and limit <= 0:
+            return
+        if config is not None:
+            self._identity(config)
+        cfg = config["configurable"] if config else {}
+        before_id = before["configurable"]["checkpoint_id"] if before else None
+        with self._lock:
+            checkpoint_keys = self.tables["checkpoints"].keys()
+            identities = sorted(
+                (json.loads(k) for k in checkpoint_keys),
+                key=lambda parts: parts[1],
+                reverse=True,
+            )
+        count = 0
+        for ns, checkpoint_id in identities:
+            if "checkpoint_ns" in cfg and ns != cfg["checkpoint_ns"]:
+                continue
+            if cfg.get("checkpoint_id") and checkpoint_id != cfg["checkpoint_id"]:
+                continue
+            if before_id and checkpoint_id >= before_id:
+                continue
+            item = self.get_tuple(self._config(self._thread_id, ns, checkpoint_id))
+            if filter and not all(item.metadata.get(k) == v for k, v in filter.items()):
+                continue
+            yield item
+            count += 1
+            if limit is not None and count >= limit:
+                break
+
+    def delete_thread(self, thread_id: str) -> None:
+        with self._lock:
+            if thread_id != self._thread_id:
+                raise ValueError("Can only delete the currently bound Flink key")
+            for table in self.tables.values():
+                table.clear()

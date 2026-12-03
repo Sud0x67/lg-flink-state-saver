@@ -1,0 +1,86 @@
+"""Verify backend visibility and read-cache coherence while a graph is still running."""
+
+import pytest
+from langgraph.checkpoint.base import empty_checkpoint
+
+from lg_flink_state_saver.state_io import StateIO, StateTable
+from tests.state_backend import MemoryState, make_saver
+
+
+def test_checkpoint_and_writes_reach_backend_before_graph_operation_returns():
+    saver, storage = make_saver()
+    try:
+
+        def operation():
+            cp = empty_checkpoint()
+            cp.update(channel_values={"value": [42]}, channel_versions={"value": 1})
+            config = {"configurable": {"thread_id": "a", "checkpoint_ns": ""}}
+            saved = saver.put(config, cp, {"source": "loop", "step": 1}, {"value": 1})
+            saver.put_writes(saved, [("value", [43])], "task")
+            # Inspect the underlying state on its owner thread while operation()
+            # is still running. A saver-local write set cannot satisfy this check.
+            snapshot = saver.io.call(storage.snapshot)
+            for name in ("checkpoints", "blobs", "writes", "write_index", "heads"):
+                assert snapshot["maps"]["a"].get(name), name
+            assert snapshot["values"]["a"]["identity"] == "a"
+
+        saver.run(operation)
+    finally:
+        saver.close()
+
+
+def test_direct_put_and_clear_keep_read_cache_coherent():
+    storage = MemoryState()
+    state = storage.maps["blobs"]
+    state.put("existing", b"old")
+    io = StateIO()
+    table = StateTable(state, io)
+    try:
+
+        def operation():
+            assert table.get("existing") == b"old"
+            assert table.get("existing") == b"old"
+            assert len(storage.reads) == 1
+            assert table.get("new") is None
+            table.put("existing", b"updated")
+            table.put("new", b"created")
+            # Direct state inspection bypasses the StateTable read cache.
+            assert io.call(lambda: dict(state.data)) == {"existing": b"updated", "new": b"created"}
+            assert table.get("existing") == b"updated"
+            assert table.get("new") == b"created"
+            assert len(storage.reads) == 2
+            assert table.keys() == {"existing", "new"}
+            table.clear()
+            assert io.call(lambda: dict(state.data)) == {}
+            assert table.keys() == set()
+            assert table.get("existing") is None
+            table.put("existing", b"recreated")
+            assert table.get("existing") == b"recreated"
+            assert table.keys() == {"existing"}
+
+        io.run(operation)
+    finally:
+        io.close()
+
+
+@pytest.mark.parametrize("method", ["put", "clear"])
+def test_failed_state_mutation_does_not_poison_read_cache(monkeypatch, method):
+    storage = MemoryState()
+    state = storage.maps["blobs"]
+    state.put("key", b"old")
+    io = StateIO()
+    table = StateTable(state, io)
+    assert table.get("key") == b"old"
+
+    def fail(*args):
+        storage.check()
+        raise RuntimeError("state service unavailable")
+
+    monkeypatch.setattr(state, method, fail)
+    try:
+        with pytest.raises(RuntimeError, match="state service unavailable"):
+            io.run(lambda: table.put("key", b"unwritten") if method == "put" else table.clear())
+        assert io.run(lambda: table.get("key")) == b"old"
+        assert state.data["key"] == b"old"
+    finally:
+        io.close()

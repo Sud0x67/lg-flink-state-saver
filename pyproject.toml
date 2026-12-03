@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lg-flink-state-saver"
+version = "0.1.0"
+description = "LangGraph and LangChain agent checkpoints backed by Flink managed keyed state"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["langgraph", "langchain", "flink", "pyflink", "checkpoint", "agent"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = ["langgraph>=1.2.25,<2", "langgraph-checkpoint>=4.3.2,<5"]
+
+[project.optional-dependencies]
+flink = ["apache-flink>=2.2.1,<2.3"]
+agent = ["langchain>=1.5.2,<2", "langchain-openai>=1.8.5,<2"]
+dev = ["pytest>=8,<10", "ruff>=0.14,<1", "build>=1.2", "twine>=6,<7"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lg_flink_state_saver"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/examples", "/tests", "/README.md", "/RELEASING.md", "/LICENSE", "/pyproject.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["integration: starts a real Flink JVM (requires the flink extra and Java)"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
