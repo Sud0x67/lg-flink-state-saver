@@ -30,9 +30,12 @@ agent = ["langchain>=1.5.2,<2", "langchain-openai>=1.8.5,<2", "python-dotenv>=1.
 dev = ["pytest>=8,<10", "ruff>=0.14,<1", "build>=1.2", "twine>=6,<7"]
 
 [tool.hatch.build.targets.wheel]
+# Twine 6 supports core metadata through 2.4.
+core-metadata-version = "2.4"
 packages = ["src/lg_flink_state_saver"]
 
 [tool.hatch.build.targets.sdist]
+core-metadata-version = "2.4"
 include = ["/.env.example", "/src", "/examples", "/tests", "/README.md", "/README.en.md", "/RELEASING.md", "/LICENSE", "/pyproject.toml"]
 
 [tool.pytest.ini_options]
