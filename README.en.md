@@ -12,7 +12,6 @@ The package provides two entry points:
 - `LangGraphProcessFunction`: wrap a graph or agent as a PyFlink operator.
 - `FlinkStateSaver`: add LangGraph checkpointing to an existing keyed operator.
 
-Extracted from [langgraph4flink_examples](https://github.com/Sud0x67/langgraph4flink_examples).
 
 ## Quick start
 

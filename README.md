@@ -11,7 +11,6 @@ checkpoint / savepoint 一起恢复，并在调整并行度时重新分配。
 - `LangGraphProcessFunction`：将图或 Agent 包装成 PyFlink 算子。
 - `FlinkStateSaver`：在已有的 keyed 算子中接入 LangGraph checkpoint。
 
-代码抽取自 [langgraph4flink_examples](https://github.com/Sud0x67/langgraph4flink_examples)。
 
 ## 快速开始
 
