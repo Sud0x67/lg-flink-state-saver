@@ -96,14 +96,6 @@ class StateIO:
             with self._lifecycle:
                 self._running = self._accepting = False
 
-    def call(self, operation: Callable[[], T]) -> T:
-        """Forward a state operation to the operator thread."""
-        return self.run_on_operator_thread(operation)
-
-    def run(self, operation: Callable[[], T]) -> T:
-        """Run a graph callback while the operator thread handles state requests."""
-        return self.run_graph_callback(operation)
-
     def close(self) -> None:
         """Release the graph executor after the active invocation has finished."""
         self.assert_owner()

@@ -173,11 +173,11 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
             self.identity_state.update(thread_id)
         self._thread_id = thread_id
 
-    def run(self, operation: Callable[[], T]) -> T:
+    def run(self, graph_callback: Callable[[], T]) -> T:
         """Service managed-state access while executing a synchronous callback."""
         self.io.assert_owner()
         try:
-            return self.io.run_graph_callback(operation)
+            return self.io.run_graph_callback(graph_callback)
         finally:
             for table in self.tables.values():
                 table.reset()

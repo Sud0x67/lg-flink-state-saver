@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lg-flink-state-saver"
-version = "0.2.0"
+version = "0.3.0"
 description = "LangGraph and LangChain agent checkpoints backed by Flink managed keyed state"
 readme = "README.en.md"
 requires-python = ">=3.11"
