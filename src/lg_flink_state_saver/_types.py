@@ -43,7 +43,7 @@ class PendingWrite(NamedTuple):
 class StateRequest(NamedTuple, Generic[T]):
     """An owner-thread operation paired with its result future."""
 
-    operation: Callable[[], T]
+    state_operation: Callable[[], T]
     response: Future[T]
 
 

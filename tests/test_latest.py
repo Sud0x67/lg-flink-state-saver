@@ -277,7 +277,7 @@ def test_prune_validates_before_deleting_and_is_restricted_to_idle_bound_key():
         with pytest.raises(RuntimeError, match="operator thread"):
             saver.run(lambda: saver.prune(["a"]))
         with pytest.raises(RuntimeError, match="idle operator"):
-            saver.run(lambda: saver.io.call(lambda: saver.prune(["a"])))
+            saver.run(lambda: saver.io.run_on_operator_thread(lambda: saver.prune(["a"])))
         assert storage.snapshot() == before
         saver.prune(["a"], strategy="delete")
         assert all(not state.data for state in storage.maps.values())

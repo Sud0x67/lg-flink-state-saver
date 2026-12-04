@@ -47,7 +47,7 @@ def _key(*parts: str | int | float) -> str:
 
 
 class FlinkStateSaver(BaseCheckpointSaver[str]):
-    """One thread per Flink key; namespaces and channel versions are separate rows.
+    """One LangGraph thread ID per Flink key; namespaces and channel versions are separate rows.
 
     Call bind() before each input and run() around graph execution. State reads
     and mutations are serviced on the operator thread; mutations reach the
@@ -157,7 +157,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
         self.io.assert_owner()
 
     def bind(self, thread_id: str) -> None:
-        """Select the current Flink key and discard all previous record caches."""
+        """Bind the graph thread ID to the current Flink key and discard cached reads."""
         self._enter_callback()
         self._thread_id = None
         for table in self.tables.values():
@@ -177,7 +177,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
         """Service managed-state access while executing a synchronous callback."""
         self.io.assert_owner()
         try:
-            return self.io.run(operation)
+            return self.io.run_graph_callback(operation)
         finally:
             for table in self.tables.values():
                 table.reset()
@@ -226,7 +226,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
         counter = int(current.split(".", 1)[0]) if current is not None else 0
         return f"{counter + 1:032}.{uuid4().hex}"
 
-    def _identity(self, config: RunnableConfig) -> tuple[str, str, str | None]:
+    def _parse_checkpoint_config(self, config: RunnableConfig) -> tuple[str, str, str | None]:
         cfg = config["configurable"]
         thread = str(cfg["thread_id"])
         if thread != self._thread_id:
@@ -234,7 +234,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
         return thread, cfg.get("checkpoint_ns", ""), cfg.get("checkpoint_id")
 
     @staticmethod
-    def _config(thread: str, ns: str, checkpoint_id: str) -> RunnableConfig:
+    def _make_checkpoint_config(thread: str, ns: str, checkpoint_id: str) -> RunnableConfig:
         return {
             "configurable": {
                 "thread_id": thread,
@@ -246,7 +246,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
     def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
         """Retrieve a checkpoint and its pending writes for the bound key."""
         with self._lock:
-            thread, ns, checkpoint_id = self._identity(config)
+            thread, ns, checkpoint_id = self._parse_checkpoint_config(config)
             checkpoint_id = checkpoint_id or self._read("heads", ns)
             if checkpoint_id is None:
                 return None
@@ -264,10 +264,12 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
             writes = [self._read_pending_write(entry) for entry in index]
             writes.sort(key=lambda w: writes_sort_key(w.task_path, w.task_id, w.write_index))
             return CheckpointTuple(
-                config=self._config(thread, ns, checkpoint_id),
+                config=self._make_checkpoint_config(thread, ns, checkpoint_id),
                 checkpoint=checkpoint,
                 metadata=row["metadata"],
-                parent_config=self._config(thread, ns, row["parent"]) if row["parent"] else None,
+                parent_config=self._make_checkpoint_config(thread, ns, row["parent"])
+                if row["parent"]
+                else None,
                 pending_writes=[(w.task_id, w.channel, w.value) for w in writes],
             )
 
@@ -280,7 +282,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
     ) -> RunnableConfig:
         """Persist checkpoint metadata and changed channel values."""
         with self._lock:
-            thread, ns, parent = self._identity(config)
+            thread, ns, parent = self._parse_checkpoint_config(config)
             checkpoint_id = checkpoint["id"]
             copy = checkpoint.copy()
             copy["channel_values"] = {}
@@ -303,7 +305,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
             head: str | None = self._read("heads", ns)
             if head is None or checkpoint_id > head:
                 self._write("heads", ns, checkpoint_id)
-            return self._config(thread, ns, checkpoint_id)
+            return self._make_checkpoint_config(thread, ns, checkpoint_id)
 
     def put_writes(
         self,
@@ -314,7 +316,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
     ) -> None:
         """Persist task writes, preserving LangGraph's retry semantics."""
         with self._lock:
-            _, ns, checkpoint_id = self._identity(config)
+            _, ns, checkpoint_id = self._parse_checkpoint_config(config)
             if checkpoint_id is None:
                 raise ValueError("Pending writes require checkpoint_id")
             index_key = _key(ns, checkpoint_id)
@@ -347,7 +349,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
         if thread is None:
             raise ValueError("Bind the current Flink key before listing checkpoints")
         if config is not None:
-            self._identity(config)
+            self._parse_checkpoint_config(config)
         cfg = config["configurable"] if config else {}
         before_id = before["configurable"]["checkpoint_id"] if before else None
         with self._lock:
@@ -365,7 +367,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
                 continue
             if before_id and checkpoint_id >= before_id:
                 continue
-            item = self.get_tuple(self._config(thread, ns, checkpoint_id))
+            item = self.get_tuple(self._make_checkpoint_config(thread, ns, checkpoint_id))
             if item is None:
                 raise RuntimeError("Checkpoint disappeared while listing history")
             if filter and not all(item.metadata.get(k) == v for k, v in filter.items()):
@@ -399,12 +401,12 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
                 self.delete_thread(self._thread_id)
                 return
             try:
-                self._prune_latest()
+                self._prune_obsolete_state()
             finally:
                 for table in self.tables.values():
                     table.reset()
 
-    def _prune_latest(self) -> None:
+    def _prune_obsolete_state(self) -> None:
         """Plan and validate reachable rows before deleting any state."""
         existing = {name: table.keys() for name, table in self.tables.items()}
         rows: dict[CheckpointKey, CheckpointRecord] = {}

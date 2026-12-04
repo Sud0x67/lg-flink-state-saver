@@ -51,8 +51,8 @@ class StateIO:
             if self._running:
                 raise RuntimeError("State maintenance requires an idle operator thread")
 
-    def call(self, operation: Callable[[], T]) -> T:
-        """Execute an operation on the owner thread and return its result."""
+    def run_on_operator_thread(self, state_operation: Callable[[], T]) -> T:
+        """Execute a state operation on the operator thread and return its result."""
         response: Future[T] | None = None
         with self._lifecycle:
             if self._closed:
@@ -61,40 +61,48 @@ class StateIO:
                 if not self._accepting:
                     raise RuntimeError("Worker state access requires an active saver.run()")
                 pending: Future[T] = Future()
-                self.requests.put(StateRequest(operation, pending))
+                self.requests.put(StateRequest(state_operation, pending))
                 response = pending
-        return operation() if response is None else response.result()
+        return state_operation() if response is None else response.result()
 
-    def _finish(self, _: Future[Any]) -> None:
+    def _on_graph_done(self, _: Future[Any]) -> None:
         # Queue the completion marker while excluding new requests. Requests
         # already accepted stay ahead of the marker and are always serviced.
         with self._lifecycle:
             self._accepting = False
             self.requests.put(None)
 
-    def run(self, operation: Callable[[], T]) -> T:
-        """Run a graph operation while servicing its managed-state requests."""
+    def run_graph_callback(self, graph_callback: Callable[[], T]) -> T:
+        """Run the callback on a worker and service its state requests on the operator thread."""
         self.assert_owner()
         with self._lifecycle:
             if self._closed:
                 raise RuntimeError("StateIO is closed")
             if self._running:
-                raise RuntimeError("StateIO.run() cannot be nested")
+                raise RuntimeError("StateIO.run_graph_callback() cannot be nested")
             self._running = self._accepting = True
         try:
-            result = self.executor.submit(copy_context().run, operation)
-            result.add_done_callback(self._finish)
+            graph_future = self.executor.submit(copy_context().run, graph_callback)
+            graph_future.add_done_callback(self._on_graph_done)
             while True:
                 request = self.requests.get()
                 if request is None:
-                    return result.result()
+                    return graph_future.result()
                 try:
-                    request.response.set_result(request.operation())
+                    request.response.set_result(request.state_operation())
                 except BaseException as exc:  # noqa: BLE001 - propagate RPC failures
                     request.response.set_exception(exc)
         finally:
             with self._lifecycle:
                 self._running = self._accepting = False
+
+    def call(self, operation: Callable[[], T]) -> T:
+        """Forward a state operation to the operator thread."""
+        return self.run_on_operator_thread(operation)
+
+    def run(self, operation: Callable[[], T]) -> T:
+        """Run a graph callback while the operator thread handles state requests."""
+        return self.run_graph_callback(operation)
 
     def close(self) -> None:
         """Release the graph executor after the active invocation has finished."""
@@ -121,26 +129,26 @@ class StateTable:
     def get(self, key: str) -> bytes | None:
         """Read a row, reusing a successful read within the current invocation."""
         if key not in self.cache:
-            raw = self.io.call(lambda: self.state.get(key))
+            raw = self.io.run_on_operator_thread(lambda: self.state.get(key))
             self.cache[key] = bytes(raw) if raw is not None else None
         return self.cache[key]
 
     def put(self, key: str, value: bytes) -> None:
         """Persist a row before updating its cached value."""
-        self.io.call(lambda: self.state.put(key, value))
+        self.io.run_on_operator_thread(lambda: self.state.put(key, value))
         self.cache[key] = value
 
     def remove(self, key: str) -> None:
         """Remove a managed row before invalidating its cached value."""
-        self.io.call(lambda: self.state.remove(key))
+        self.io.run_on_operator_thread(lambda: self.state.remove(key))
         self.cache[key] = None
 
     def keys(self) -> set[str]:
         """Materialize managed-state keys on the operator thread."""
         # Consume the backend iterator on its owner thread as well.
-        return set(self.io.call(lambda: list(self.state.keys())))
+        return set(self.io.run_on_operator_thread(lambda: list(self.state.keys())))
 
     def clear(self) -> None:
         """Clear both managed rows and cached reads for the current key."""
-        self.io.call(self.state.clear)
+        self.io.run_on_operator_thread(self.state.clear)
         self.reset()

@@ -19,7 +19,7 @@ def test_checkpoint_and_writes_reach_backend_before_graph_operation_returns():
             saver.put_writes(saved, [("value", [43])], "task")
             # Inspect the underlying state on its owner thread while operation()
             # is still running. A saver-local write set cannot satisfy this check.
-            snapshot = saver.io.call(storage.snapshot)
+            snapshot = saver.io.run_on_operator_thread(storage.snapshot)
             for name in ("checkpoints", "blobs", "writes", "write_index", "heads"):
                 assert snapshot["maps"]["a"].get(name), name
             assert snapshot["values"]["a"]["identity"] == "a"
@@ -45,20 +45,23 @@ def test_direct_put_and_clear_keep_read_cache_coherent():
             table.put("existing", b"updated")
             table.put("new", b"created")
             # Direct state inspection bypasses the StateTable read cache.
-            assert io.call(lambda: dict(state.data)) == {"existing": b"updated", "new": b"created"}
+            assert io.run_on_operator_thread(lambda: dict(state.data)) == {
+                "existing": b"updated",
+                "new": b"created",
+            }
             assert table.get("existing") == b"updated"
             assert table.get("new") == b"created"
             assert len(storage.reads) == 2
             assert table.keys() == {"existing", "new"}
             table.clear()
-            assert io.call(lambda: dict(state.data)) == {}
+            assert io.run_on_operator_thread(lambda: dict(state.data)) == {}
             assert table.keys() == set()
             assert table.get("existing") is None
             table.put("existing", b"recreated")
             assert table.get("existing") == b"recreated"
             assert table.keys() == {"existing"}
 
-        io.run(operation)
+        io.run_graph_callback(operation)
     finally:
         io.close()
 
@@ -84,8 +87,8 @@ def test_failed_state_mutation_does_not_poison_read_cache(monkeypatch, method):
                 "clear": table.clear,
                 "remove": lambda: table.remove("key"),
             }
-            io.run(operations[method])
-        assert io.run(lambda: table.get("key")) == b"old"
+            io.run_graph_callback(operations[method])
+        assert io.run_graph_callback(lambda: table.get("key")) == b"old"
         assert state.data["key"] == b"old"
     finally:
         io.close()
@@ -101,13 +104,13 @@ def test_worker_access_outside_run_fails_instead_of_hanging(after_run):
 
     def access():
         try:
-            io.call(lambda: 42)
+            io.run_on_operator_thread(lambda: 42)
         except RuntimeError as exc:
             errors.put(str(exc))
 
     try:
         if after_run:
-            assert io.run(lambda: io.call(lambda: 42)) == 42
+            assert io.run_graph_callback(lambda: io.run_on_operator_thread(lambda: 42)) == 42
         worker = Thread(target=access, daemon=True)
         worker.start()
         worker.join(timeout=2)
@@ -121,16 +124,18 @@ def test_nested_run_and_close_during_run_fail_without_breaking_service():
     io = StateIO()
     try:
         for operation, message in (
-            (lambda: io.run(lambda: None), "cannot be nested"),
+            (lambda: io.run_graph_callback(lambda: None), "cannot be nested"),
             (io.close, "during run"),
         ):
             with pytest.raises(RuntimeError, match=message):
-                io.run(lambda operation=operation: io.call(operation))
-            assert io.run(lambda: io.call(lambda: 42)) == 42
+                io.run_graph_callback(
+                    lambda operation=operation: io.run_on_operator_thread(operation)
+                )
+            assert io.run_graph_callback(lambda: io.run_on_operator_thread(lambda: 42)) == 42
     finally:
         io.close()
     with pytest.raises(RuntimeError, match="closed"):
-        io.run(lambda: None)
+        io.run_graph_callback(lambda: None)
 
 
 def test_remove_reaches_backend_and_invalidates_cached_rows():
@@ -140,7 +145,7 @@ def test_remove_reaches_backend_and_invalidates_cached_rows():
     try:
         table.put("key", b"stored")
         assert table.get("key") == b"stored"
-        io.run(lambda: table.remove("key"))
+        io.run_graph_callback(lambda: table.remove("key"))
         assert not storage.maps["blobs"].data
         assert table.get("key") is None
         table.remove("key")  # Removing an absent row is idempotent.
