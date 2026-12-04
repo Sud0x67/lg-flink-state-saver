@@ -11,6 +11,35 @@ checkpoint / savepoint 一起恢复，并在调整并行度时重新分配。
 - `LangGraphProcessFunction`：将图或 Agent 包装成 PyFlink 算子。
 - `FlinkStateSaver`：在已有的 keyed 算子中接入 LangGraph checkpoint。
 
+## FlinkStateSaver 如何工作
+
+以 Alice 的一条消息为例。`key_by` 按 `session_id` 分组，算子用当前 Flink key
+作为 LangGraph 的 `thread_id`。图通过 `FlinkStateSaver` 读取并更新这个会话的状态。
+
+```mermaid
+sequenceDiagram
+    participant Op as PyFlink 算子
+    participant Graph as LangGraph 图或 Agent
+    participant Saver as FlinkStateSaver
+    participant State as Flink keyed state
+    Op->>Saver: invoke，thread_id = alice
+    Saver->>Graph: 运行图，使用同步持久化
+    Graph->>Saver: get_tuple，读取最新 checkpoint
+    Saver->>State: 读取 Alice 的状态
+    State-->>Saver: 已保存的数据（首次调用为空）
+    Saver-->>Graph: checkpoint 和待处理的写入（如有）
+    loop 图执行期间
+        Graph->>Saver: put / put_writes，保存图的进度
+        Saver->>State: 通过算子线程写入 Alice 的状态
+    end
+    Graph-->>Saver: 返回结果或中断请求
+    Saver->>State: 保留最新 checkpoint 及恢复所需的数据
+    Saver-->>Op: 返回结果，由算子发往下游
+```
+
+Alice 的下一条消息会读到这次保存的进度，Bob 的消息会读取 Bob 自己的状态。
+Flink 为作业创建 checkpoint 或 savepoint 时，会将这些 keyed state 一起纳入快照。
+作业从快照恢复后，saver 就能读到快照中各会话的进度。
 
 ## 快速开始
 

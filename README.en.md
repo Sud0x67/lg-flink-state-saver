@@ -12,6 +12,37 @@ The package provides two entry points:
 - `LangGraphProcessFunction`: wrap a graph or agent as a PyFlink operator.
 - `FlinkStateSaver`: add LangGraph checkpointing to an existing keyed operator.
 
+## How FlinkStateSaver works
+
+Consider a message from Alice. After `key_by` groups events by `session_id`, the
+operator passes the current Flink key as the LangGraph `thread_id`. The graph
+uses `FlinkStateSaver` to read and update that session's state.
+
+```mermaid
+sequenceDiagram
+    participant Op as PyFlink operator
+    participant Graph as LangGraph graph or agent
+    participant Saver as FlinkStateSaver
+    participant State as Flink keyed state
+    Op->>Saver: invoke with thread_id = alice
+    Saver->>Graph: Run graph with synchronous persistence
+    Graph->>Saver: get_tuple to load the latest checkpoint
+    Saver->>State: Read Alice's state
+    State-->>Saver: Saved data (empty on first call)
+    Saver-->>Graph: Checkpoint and pending writes, if any
+    loop During graph execution
+        Graph->>Saver: put / put_writes to save progress
+        Saver->>State: Write Alice's state on the operator thread
+    end
+    Graph-->>Saver: Return result or interrupt request
+    Saver->>State: Keep the latest checkpoint and its recovery dependencies
+    Saver-->>Op: Return result for downstream output
+```
+
+Alice's next message picks up from her saved progress. Bob's messages read his
+own state. When Flink takes a job checkpoint or savepoint, the snapshot includes
+this keyed state. After the job restores from that snapshot, the saver can read
+each session's progress as of the snapshot. [View the diagram on GitHub](https://github.com/Sud0x67/lg-flink-state-saver/blob/main/README.en.md#how-flinkstatesaver-works).
 
 ## Quick start
 
