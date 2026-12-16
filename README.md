@@ -196,8 +196,9 @@ self.saver.close()
 ```
 
 `invoke()` 自动绑定当前 key，并使用 `durability="sync"`，确保持久化写入完成后才返回。
-可通过 `config=` 传入 metadata、递归限制和 checkpoint namespace。
-如果显式指定 checkpoint id，必须是该 namespace 当前最新的 ID。
+可通过 `config=` 传入 metadata 和递归限制。顶层 `invoke()` 只接受默认的空
+`checkpoint_ns`，子图的 namespace 由 LangGraph 管理。请用不同的 Flink key 隔离会话。
+如果显式指定 `checkpoint_id`，必须是当前会话最新的根 checkpoint ID。
 
 需要检查保留的 checkpoint 或使用其他图接口时，先 `saver.bind(thread_id)`，
 再将操作放在 `saver.run(lambda: ...)` 中。`graph.stream()`、`saver.list()` 等迭代器

@@ -9,7 +9,7 @@ from .saver import FlinkStateSaver as FlinkStateSaver
 if TYPE_CHECKING:
     from .operator import LangGraphProcessFunction as LangGraphProcessFunction
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 __all__ = ["FlinkStateSaver", "LangGraphProcessFunction"]
 
 

@@ -470,3 +470,99 @@ def test_delta_history_survives_interrupt_resume_after_restore():
             restored.close()
     finally:
         saver.close()
+
+
+def test_restore_with_slower_clock_advances_head(monkeypatch):
+    import time
+
+    from langgraph.checkpoint.base import id as checkpoint_ids
+
+    saver, storage = make_saver()
+    try:
+        saver.invoke(graph_for(saver), {"amount": 10}, thread_id="a")
+        snapshot = storage.snapshot()
+    finally:
+        saver.close()
+
+    # Simulate a fresh UUID generator on a machine with an earlier clock.
+    earlier = time.time_ns() - 60_000_000_000
+    monkeypatch.setattr(checkpoint_ids, "_last_v6_timestamp", None)
+    monkeypatch.setattr(time, "time_ns", lambda: earlier)
+    restored, _ = make_saver(snapshot=snapshot)
+    try:
+        graph = graph_for(restored)
+        for amount, total in [(2, 12), (3, 15)]:
+            assert restored.invoke(graph, {"amount": amount}, thread_id="a")["total"] == total
+            assert restored.get_tuple(config()).checkpoint["channel_values"]["total"] == total
+    finally:
+        restored.close()
+
+
+def test_replaying_ancestor_does_not_move_head_back_after_clock_skew():
+    saver, _ = make_saver()
+    try:
+        old = checkpoint(9, {}, {})
+        new = checkpoint(1, {}, {})
+        metadata = {"source": "loop", "step": 1}
+        parent = saver.put(config(), old, metadata, {})
+        saver.put(parent, new, metadata, {})
+        saver.put(config(), old, metadata, {})
+        saver.prune(["a"])
+        assert saver.get_tuple(config()).checkpoint["id"] == new["id"]
+        assert saver.get_tuple(parent) is None
+    finally:
+        saver.close()
+
+
+def test_missing_head_record_fails_before_graph_can_replace_it():
+    saver, storage = make_saver()
+    try:
+        graph = graph_for(saver)
+        saver.invoke(graph, {"amount": 10}, thread_id="a")
+        latest = saver.get_tuple(config()).config
+        storage.maps["checkpoints"].clear()
+        before = storage.snapshot()
+        for requested in [None, latest]:
+            with pytest.raises(RuntimeError, match="head references a missing checkpoint"):
+                saver.invoke(graph, {"amount": 1}, thread_id="a", config=requested)
+            assert storage.snapshot() == before
+    finally:
+        saver.close()
+
+
+def test_delete_thread_rejects_stale_binding_on_operator_and_worker():
+    saver, storage = make_saver()
+    try:
+        graph = graph_for(saver)
+        saver.invoke(graph, {"amount": 1}, thread_id="a")
+        storage.current_key = "b"
+        saver.invoke(graph, {"amount": 2}, thread_id="b")
+        storage.current_key = "a"
+        before = storage.snapshot()
+        with pytest.raises(ValueError, match="currently bound"):
+            saver.delete_thread("b")
+        with pytest.raises(ValueError, match="currently bound"):
+            saver.run(lambda: saver.delete_thread("b"))
+        assert storage.snapshot() == before
+        saver.bind("a")
+        saver.run(lambda: saver.delete_thread("a"))
+        assert saver.get_tuple(config()) is None
+    finally:
+        saver.close()
+
+
+def test_nonempty_top_level_namespace_rejected_before_binding():
+    saver, storage = make_saver()
+    try:
+        storage.current_key = "b"
+        before = storage.snapshot()
+        with pytest.raises(ValueError, match="checkpoint_ns"):
+            saver.invoke(
+                graph_for(saver),
+                {"amount": 5},
+                thread_id="b",
+                config={"configurable": {"checkpoint_ns": "other"}},
+            )
+        assert storage.snapshot() == before
+    finally:
+        saver.close()

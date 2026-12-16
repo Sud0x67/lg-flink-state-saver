@@ -43,8 +43,8 @@ For each release, confirm that CI passes and the release versions match, then
 create and push the version tag:
 
 ```bash
-git tag v0.3.0
-git push origin v0.3.0
+git tag v0.3.1
+git push origin v0.3.1
 ```
 
 `.github/workflows/publish.yml` checks the version tag, runs lint and tests,
@@ -63,7 +63,7 @@ Do not store tokens in the repository. For token authentication, use
 After validating the artifacts:
 
 ```bash
-python -m twine upload dist/lg_flink_state_saver-0.3.0-py3-none-any.whl dist/lg_flink_state_saver-0.3.0.tar.gz
+python -m twine upload dist/lg_flink_state_saver-0.3.1-py3-none-any.whl dist/lg_flink_state_saver-0.3.1.tar.gz
 ```
 
 TestPyPI has separate credentials. To test an upload there, use
@@ -74,7 +74,7 @@ TestPyPI has separate credentials. To test an upload there, use
 In a fresh Python 3.11 environment:
 
 ```bash
-pip install --index-url https://pypi.org/simple 'lg-flink-state-saver[flink,agent]==0.3.0'
+pip install --index-url https://pypi.org/simple 'lg-flink-state-saver[flink,agent]==0.3.1'
 python -c 'from lg_flink_state_saver import FlinkStateSaver; print(FlinkStateSaver)'
 ```
 

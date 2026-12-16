@@ -215,8 +215,10 @@ self.saver.close()
 ```
 
 `invoke()` binds the current key and uses `durability="sync"`, so persistence writes
-finish before it returns. Pass metadata, recursion limits, or checkpoint namespaces
-through `config=`. An explicit checkpoint ID must identify that namespace's latest checkpoint.
+finish before it returns. Pass metadata and recursion limits through `config=`.
+Top-level `invoke()` requires the default empty `checkpoint_ns`. LangGraph manages
+subgraph namespaces. Use distinct Flink keys to isolate sessions. An explicit
+`checkpoint_id` must identify the session's latest root checkpoint.
 
 To inspect retained checkpoints or use other graph methods, call
 `saver.bind(thread_id)` first, then execute the operation inside `saver.run(lambda: ...)`.

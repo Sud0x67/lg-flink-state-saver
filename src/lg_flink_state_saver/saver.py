@@ -135,16 +135,16 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
         configurable = dict(merged.get("configurable", {}))
         if configurable.get("thread_id", thread_id) != thread_id:
             raise ValueError("config thread_id does not match the current Flink key")
+        if configurable.get("checkpoint_ns"):
+            raise ValueError("Top-level invoke requires an empty checkpoint_ns")
         if kwargs.get("durability", "sync") != "sync":
             raise ValueError("Flink invocation requires durability='sync'")
         configurable["thread_id"] = thread_id
         merged["configurable"] = configurable
         self.bind(thread_id)
         requested = configurable.get("checkpoint_id")
-        if requested is not None:
-            namespace = configurable.get("checkpoint_ns", "")
-            if requested != self._read("heads", namespace):
-                raise ValueError("latest retention can invoke only the latest checkpoint_id")
+        if requested is not None and requested != self._read("heads", ""):
+            raise ValueError("latest retention can invoke only the latest checkpoint_id")
         kwargs["durability"] = "sync"
         result = self.run(lambda: graph.invoke(value, merged, **kwargs))
         self.prune([thread_id], strategy="keep_latest")
@@ -252,6 +252,8 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
                 return None
             row: CheckpointRecord | None = self._read("checkpoints", _key(ns, checkpoint_id))
             if row is None:
+                if checkpoint_id == self._read("heads", ns):
+                    raise RuntimeError("Checkpoint head references a missing checkpoint")
                 return None
             checkpoint = row["checkpoint"]
             for channel in row["blob_channels"]:
@@ -301,9 +303,16 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
                 "metadata": get_checkpoint_metadata(config, metadata),
                 "parent": parent,
             }
-            self._write("checkpoints", _key(ns, checkpoint_id), row)
+            record_key = _key(ns, checkpoint_id)
             head: str | None = self._read("heads", ns)
-            if head is None or checkpoint_id > head:
+            # A restored worker's clock can trail the previous worker's clock.
+            # Direct children advance the head even if their UUID sorts earlier.
+            advance_head = head is None or parent == head
+            if head is not None and parent != head and checkpoint_id > head:
+                # A replay of an older, retained ancestor must not undo that advance.
+                advance_head = self.tables["checkpoints"].get(record_key) is None
+            self._write("checkpoints", record_key, row)
+            if advance_head:
                 self._write("heads", ns, checkpoint_id)
             return self._make_checkpoint_config(thread, ns, checkpoint_id)
 
@@ -394,7 +403,7 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
             if (
                 self._thread_id is None
                 or any(t != self._thread_id for t in thread_ids)
-                or self.identity_state.value() != self._thread_id
+                or not self._matches_current_key(self._thread_id)
             ):
                 raise ValueError("Can only prune the currently bound Flink key")
             if strategy == "delete":
@@ -463,10 +472,17 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
             for key in existing[name] - live[name]:
                 self.tables[name].remove(key)
 
+    def _matches_current_key(self, thread_id: str) -> bool:
+        """Check both the saver binding and the active backend key before deletion."""
+        return (
+            thread_id == self._thread_id
+            and self.io.run_on_operator_thread(self.identity_state.value) == thread_id
+        )
+
     def delete_thread(self, thread_id: str) -> None:
         """Delete all checkpoint history for the currently bound thread."""
         with self._lock:
-            if thread_id != self._thread_id:
+            if not self._matches_current_key(thread_id):
                 raise ValueError("Can only delete the currently bound Flink key")
             for table in self.tables.values():
                 table.clear()
